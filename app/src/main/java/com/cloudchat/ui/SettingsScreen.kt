@@ -557,6 +557,10 @@ fun SettingsScreen(
                         },
                         enabled = !isJianguoyun,
                         label = { Text(if (config.type == StorageType.S3) "S3 Endpoint 地址" else if (isJianguoyun) "WebDAV 服务器 URL (坚果云专用)" else "WebDAV 服务器 URL") },
+                        placeholder = { Text(if (config.type == StorageType.WEBDAV) "例如: https://... 或 txt:a.b.com 或 302:https://..." else "https://s3.amazonaws.com") },
+                        supportingText = if (config.type == StorageType.WEBDAV && !isJianguoyun) {
+                            { Text("支持普通 URL、txt:域名（DoH并发解析TXT记录）与 302:跳转地址", fontSize = 11.sp) }
+                        } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
 
@@ -567,6 +571,7 @@ fun SettingsScreen(
                             onValueChange = { if (!isJianguoyun) editingConfig = config.copy(webDavFallbackUrl = it) },
                             enabled = !isJianguoyun,
                             label = { Text(if (isJianguoyun) "WebDAV 局域网回退 URL (坚果云模式不可用)" else "WebDAV 局域网/回退 URL (可选)") },
+                            placeholder = { Text("例如: http://192.168.1.100:5005/dav 或 txt:... 或 302:...") },
                             modifier = Modifier.fillMaxWidth()
                         )
                         Spacer(modifier = Modifier.height(8.dp))

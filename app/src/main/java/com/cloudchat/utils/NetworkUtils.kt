@@ -264,6 +264,15 @@ object NetworkUtils {
         sb.appendLine("Time: $timeStr")
         sb.appendLine("==================================================")
 
+        if (DynamicUrlResolver.isDynamicUrl(serverUrl)) {
+            sb.appendLine("[1] Server Configuration:")
+            sb.appendLine("    - Primary URL: $serverUrl (Dynamic Address: 302/TXT)")
+            sb.appendLine("    - Status: Dynamic address configured. Skipping LAN check.")
+            val msg = "[LAN Debug] 主服务为动态地址 ($serverUrl)，跳过局域网检测"
+            writeDebugLogToFile(sb.toString())
+            return LanCheckResult(false, false, emptyList(), serverUrl, msg)
+        }
+
         val host = extractHost(serverUrl)
         sb.appendLine("[1] Server Configuration:")
         sb.appendLine("    - Primary URL: $serverUrl")

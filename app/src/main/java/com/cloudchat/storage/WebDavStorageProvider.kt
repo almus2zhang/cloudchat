@@ -20,6 +20,8 @@ import okhttp3.Route
 import java.io.File
 import java.io.InputStream
 
+import com.cloudchat.utils.DynamicUrlResolver
+
 class WebDavStorageProvider(
     private val config: ServerConfig,
     private val currentUser: String,
@@ -94,9 +96,27 @@ class WebDavStorageProvider(
     @Volatile
     private var lastFailureTime = 0L
 
+    @Volatile
+    private var cachedPrimaryResolvedUrl: String? = null
+
+    @Volatile
+    private var cachedFallbackResolvedUrl: String? = null
+
     private val fallbackCheckInterval = 120 * 1000L // 2 minutes — 给主地址足够恢复时间
 
-    private fun getBaseUrl(useFallbackUrl: Boolean): String {
+    private suspend fun resolveTargetUrl(rawUrl: String, forceRefresh: Boolean = false): String {
+        if (!DynamicUrlResolver.isDynamicUrl(rawUrl)) {
+            return rawUrl
+        }
+        return try {
+            DynamicUrlResolver.resolveUrl(rawUrl, forceRefresh)
+        } catch (e: Exception) {
+            Log.w("WebDavStorage", "Failed to resolve dynamic URL: $rawUrl (${e.message})", e)
+            rawUrl
+        }
+    }
+
+    private suspend fun getBaseUrl(useFallbackUrl: Boolean, forceRefresh: Boolean = false): String {
         val check = com.cloudchat.utils.NetworkUtils.checkLanStatus(config.webDavUrl, config.webDavFallbackUrl)
         Log.d("WebDavStorage", check.debugMessage)
 
@@ -107,7 +127,15 @@ class WebDavStorageProvider(
         } else {
             config.webDavUrl.trim()
         }
-        var url = rawUrl
+
+        val resolvedUrl = resolveTargetUrl(rawUrl, forceRefresh)
+        if (useFallbackUrl || shouldForceFallback) {
+            cachedFallbackResolvedUrl = resolvedUrl
+        } else {
+            cachedPrimaryResolvedUrl = resolvedUrl
+        }
+
+        var url = resolvedUrl
         if (!url.startsWith("http")) url = "http://$url"
         val root = config.serverPath.trim().removePrefix("/").removeSuffix("/")
         val path = if (root.isEmpty()) currentUser else "$root/$currentUser"
@@ -144,12 +172,16 @@ class WebDavStorageProvider(
 
     private val baseUrl: String
         get() {
-            val now = System.currentTimeMillis()
-            if (useFallback && now - lastFailureTime > fallbackCheckInterval) {
-                useFallback = false
-                Log.d("WebDavStorage", "Attempting to switch back to primary URL")
+            val raw = if (useFallback && config.webDavFallbackUrl.isNotBlank()) {
+                cachedFallbackResolvedUrl ?: config.webDavFallbackUrl.trim()
+            } else {
+                cachedPrimaryResolvedUrl ?: config.webDavUrl.trim()
             }
-            return getBaseUrl(useFallback)
+            var url = raw
+            if (!url.startsWith("http")) url = "http://$url"
+            val root = config.serverPath.trim().removePrefix("/").removeSuffix("/")
+            val path = if (root.isEmpty()) currentUser else "$root/$currentUser"
+            return "${url.removeSuffix("/")}/$path/"
         }
 
     private suspend fun <T> runWithRetry(block: suspend (String) -> T): T {
@@ -159,15 +191,26 @@ class WebDavStorageProvider(
             Log.d("WebDavStorage", "Switching back to primary to see if it recovered")
         }
 
-        val urlToUse = getBaseUrl(useFallback)
+        val urlToUse = getBaseUrl(useFallback, forceRefresh = false)
         try {
             return block(urlToUse)
         } catch (e: java.io.IOException) {
+            val currentRaw = if (useFallback && config.webDavFallbackUrl.isNotBlank()) config.webDavFallbackUrl else config.webDavUrl
+            if (DynamicUrlResolver.isDynamicUrl(currentRaw)) {
+                Log.w("WebDavStorage", "Dynamic URL request failed: ${e.message}. Re-resolving dynamic URL with forceRefresh...", e)
+                try {
+                    val refreshedUrl = getBaseUrl(useFallback, forceRefresh = true)
+                    return block(refreshedUrl)
+                } catch (retryEx: Exception) {
+                    Log.w("WebDavStorage", "Retry with refreshed dynamic URL failed: ${retryEx.message}", retryEx)
+                }
+            }
+
             if (!useFallback && config.webDavFallbackUrl.isNotBlank()) {
                 Log.w("WebDavStorage", "Primary URL request failed: ${e.message}. Trying fallback URL.", e)
                 useFallback = true
                 lastFailureTime = System.currentTimeMillis()
-                val fallbackUrl = getBaseUrl(true)
+                val fallbackUrl = getBaseUrl(true, forceRefresh = true)
                 return block(fallbackUrl)
             } else {
                 throw e
@@ -180,24 +223,35 @@ class WebDavStorageProvider(
         var allOk = true
 
         // 主地址：对实际数据根目录 (serverPath/username/) 做 PROPFIND 列出测试
-        // （某些服务器禁止在裸根目录测试，所以改用数据根目录）
-        val primary = testSingleUrl(getBaseUrl(false))
+        val primaryUrl = getBaseUrl(false, forceRefresh = true)
+        val primary = testSingleUrl(primaryUrl)
+        val primaryResolvedTip = if (DynamicUrlResolver.isDynamicUrl(config.webDavUrl)) {
+            val res = cachedPrimaryResolvedUrl ?: DynamicUrlResolver.resolveUrl(config.webDavUrl)
+            " [动态解析至: $res]"
+        } else ""
+
         if (primary.isSuccess) {
-            report.appendLine("主地址: ${primary.getOrNull()}")
+            report.appendLine("主地址: ${primary.getOrNull()}$primaryResolvedTip")
         } else {
             allOk = false
-            report.appendLine("主地址: 连接失败 - ${primary.exceptionOrNull()?.message ?: "未知错误"}")
+            report.appendLine("主地址: 连接失败 - ${primary.exceptionOrNull()?.message ?: "未知错误"}$primaryResolvedTip")
         }
 
         // 备用地址
         val fallbackUrl = config.webDavFallbackUrl
         if (!fallbackUrl.isNullOrBlank()) {
-            val fb = testSingleUrl(getBaseUrl(true))
+            val fbUrl = getBaseUrl(true, forceRefresh = true)
+            val fb = testSingleUrl(fbUrl)
+            val fbResolvedTip = if (DynamicUrlResolver.isDynamicUrl(fallbackUrl)) {
+                val res = cachedFallbackResolvedUrl ?: DynamicUrlResolver.resolveUrl(fallbackUrl)
+                " [动态解析至: $res]"
+            } else ""
+
             if (fb.isSuccess) {
-                report.appendLine("备用地址: ${fb.getOrNull()}")
+                report.appendLine("备用地址: ${fb.getOrNull()}$fbResolvedTip")
             } else {
                 allOk = false
-                report.appendLine("备用地址: 连接失败 - ${fb.exceptionOrNull()?.message ?: "未知错误"}")
+                report.appendLine("备用地址: 连接失败 - ${fb.exceptionOrNull()?.message ?: "未知错误"}$fbResolvedTip")
             }
         } else {
             report.appendLine("备用地址: 未配置")
@@ -209,8 +263,6 @@ class WebDavStorageProvider(
 
     override suspend fun isReachable(): Boolean = withContext(Dispatchers.IO) {
         suspend fun tryOnce(url: String): Boolean = try {
-            // 只要能收到任意 HTTP 响应（含 401/403/404）即说明网络可达；
-            // 仅当连接层异常（DNS/TLS/超时/拒绝）抛 IOException 时才算不可达。
             val resp = client.newCall(
                 Request.Builder().url(url).head().addHeader("Authorization", auth).build()
             ).execute()
@@ -219,8 +271,10 @@ class WebDavStorageProvider(
         } catch (e: Exception) {
             false
         }
-        if (tryOnce(getBaseUrl(false))) return@withContext true
-        if (!config.webDavFallbackUrl.isNullOrBlank() && tryOnce(getBaseUrl(true))) return@withContext true
+        if (tryOnce(getBaseUrl(false, forceRefresh = false))) return@withContext true
+        if (!config.webDavFallbackUrl.isNullOrBlank() && tryOnce(getBaseUrl(true, forceRefresh = false))) return@withContext true
+        if (DynamicUrlResolver.isDynamicUrl(config.webDavUrl) && tryOnce(getBaseUrl(false, forceRefresh = true))) return@withContext true
+        if (!config.webDavFallbackUrl.isNullOrBlank() && DynamicUrlResolver.isDynamicUrl(config.webDavFallbackUrl) && tryOnce(getBaseUrl(true, forceRefresh = true))) return@withContext true
         false
     }
 
