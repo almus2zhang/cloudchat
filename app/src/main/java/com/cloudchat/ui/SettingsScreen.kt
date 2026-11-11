@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +67,8 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val settingsRepository = remember { SettingsRepository(context) }
+    val oneYesStore = remember { com.cloudchat.oneyes.OneYesStore(context) }
+    var showOneYesDialog by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
     val repo = remember { com.cloudchat.repository.ChatRepository(context) }
 
@@ -219,6 +222,46 @@ fun SettingsScreen(
                 }
 
                 if (appMode == com.cloudchat.model.AppMode.SELF_BUILT) {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showOneYesDialog = true },
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.CloudSync,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "OneYes 云端配置同步 (66:8890)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "端到端加密同步 / 与 Web 桌面端跨端共享配置",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = { exportLauncher.launch("cloudchat_accounts.json") },
@@ -978,6 +1021,14 @@ fun SettingsScreen(
         }
         }
     }
+
+        if (showOneYesDialog) {
+            OneYesSyncDialog(
+                onDismissRequest = { showOneYesDialog = false },
+                settingsRepository = settingsRepository,
+                oneYesStore = oneYesStore
+            )
+        }
 }
 
 @Composable

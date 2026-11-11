@@ -103,6 +103,15 @@ tasks.register('copyApk', Copy) {
     }
     doLast {
         println "APK copied to H:/web/mychat/cloudchat-debug.apk"
+        def targetI = new File("I:/web/apk")
+        if (targetI.exists()) {
+            copy {
+                from("${layout.buildDirectory.get()}/outputs/apk/debug/app-debug.apk")
+                into("I:/web/apk")
+                rename { "cloudchat-debug.apk" }
+            }
+            println "APK copied to I:/web/apk/cloudchat-debug.apk"
+        }
     }
 }
 
@@ -115,5 +124,19 @@ tasks.register('copyReleaseApk', Copy) {
     }
     doLast {
         println "APK copied to Z:/web/mychat/cloudchat.apk"
+        def targetI = new File("I:/web/apk")
+        if (targetI.exists()) {
+            copy {
+                from("${layout.buildDirectory.get()}/outputs/apk/release/app-release.apk")
+                into("I:/web/apk")
+                rename { "cloudchat.apk" }
+            }
+            copy {
+                from("${layout.buildDirectory.get()}/outputs/apk/release/app-release.apk")
+                into("I:/web/apk")
+                rename { "cloudchat-release.apk" }
+            }
+            println "APK copied to I:/web/apk/cloudchat.apk"
+        }
     }
 }
