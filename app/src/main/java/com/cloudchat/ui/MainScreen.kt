@@ -551,6 +551,10 @@ fun MainScreen(
     var showSecurityOverlay by remember { mutableStateOf(false) }
     var showGuideModal by remember { mutableStateOf(false) }
     var showDebugLogsModal by remember { mutableStateOf(false) }
+    // 分享目标配置选择：外部分享进入时暂存数据，选择目标账号后再发送
+    var shareTargetData by remember { mutableStateOf<com.cloudchat.SharedData?>(null) }
+    var showShareTargetDialog by remember { mutableStateOf(false) }
+    var pendingShareTargetId by remember { mutableStateOf<String?>(null) }
     var recentImageUri by remember { mutableStateOf<android.net.Uri?>(null) }
 
     // --- Dialog and Action States ---
@@ -1140,13 +1144,38 @@ fun MainScreen(
         rangeAnchorId = null
     }
 
+    // 把分享内容发送到当前已绑定的配置（folderId 由调用方决定：本机分享可带文件夹，跨账号分享放根目录）
+    suspend fun sendSharedPayload(data: com.cloudchat.SharedData, targetFolderId: String?) {
+        data.text?.let { chatRepository.sendMessage(it, folderId = targetFolderId) }
+        data.uri?.let { uri ->
+            val stream = context.contentResolver.openInputStream(uri)
+            val name = getFileName(context, uri)
+            val type = determineMessageType(context, uri, name)
+            chatRepository.sendMessage(name, type, stream, name, uri.toString(), folderId = targetFolderId, deleteSourceFile = deleteSourceAfterSend && type == com.cloudchat.model.MessageType.IMAGE)
+        }
+        data.uris?.forEach { uri ->
+            val stream = context.contentResolver.openInputStream(uri)
+            val name = getFileName(context, uri)
+            val type = determineMessageType(context, uri, name)
+            chatRepository.sendMessage(name, type, stream, name, uri.toString(), folderId = targetFolderId, deleteSourceFile = deleteSourceAfterSend && type == com.cloudchat.model.MessageType.IMAGE)
+        }
+    }
 
     LaunchedEffect(currentConfig, appMode) {
-        currentConfig?.let {
-            chatRepository.updateConfig(it, appMode)
-            
+        currentConfig?.let { cfg ->
+            chatRepository.updateConfig(cfg, appMode)
+
             if (appMode == com.cloudchat.model.AppMode.FULL) {
                 chatRepository.checkSecurityAuth()
+            }
+
+            // 分享目标账号已切换到位，发送暂存的分享内容（外部 URI 属于内容提供器，跨账号不携带旧文件夹）
+            val targetId = pendingShareTargetId
+            val data = shareTargetData
+            if (targetId == cfg.id && data != null) {
+                pendingShareTargetId = null
+                shareTargetData = null
+                sendSharedPayload(data, null)
             }
         }
     }
@@ -1190,24 +1219,26 @@ fun MainScreen(
         onResult = handleUris
     )
 
+    // 1) 收到外部分享：先暂存到 shareTargetData 并清掉来源，避免重复触发
     LaunchedEffect(sharedData) {
         sharedData?.let { data ->
-            scope.launch {
-                data.text?.let { chatRepository.sendMessage(it, folderId = currentFolderId) }
-                data.uri?.let { uri ->
-                    val stream = context.contentResolver.openInputStream(uri)
-                    val name = getFileName(context, uri)
-                    val type = determineMessageType(context, uri, name)
-                    chatRepository.sendMessage(name, type, stream, name, uri.toString(), folderId = currentFolderId, deleteSourceFile = deleteSourceAfterSend && type == com.cloudchat.model.MessageType.IMAGE)
-                }
-                data.uris?.forEach { uri ->
-                    val stream = context.contentResolver.openInputStream(uri)
-                    val name = getFileName(context, uri)
-                    val type = determineMessageType(context, uri, name)
-                    chatRepository.sendMessage(name, type, stream, name, uri.toString(), folderId = currentFolderId, deleteSourceFile = deleteSourceAfterSend && type == com.cloudchat.model.MessageType.IMAGE)
-                }
-                onSharedDataHandled()
-            }
+            shareTargetData = data
+            pendingShareTargetId = null
+            showShareTargetDialog = false
+            onSharedDataHandled()
+        }
+    }
+
+    // 2) 处理暂存的分享：accounts 加载完成后决定弹选择器还是直接发
+    LaunchedEffect(accounts, shareTargetData, showShareTargetDialog, pendingShareTargetId) {
+        val data = shareTargetData ?: return@LaunchedEffect
+        if (accounts.isEmpty()) return@LaunchedEffect          // 冷启动等 DataStore 加载
+        if (showShareTargetDialog || pendingShareTargetId != null) return@LaunchedEffect // 正在选择/等待切换
+        if (accounts.size > 1) {
+            showShareTargetDialog = true
+        } else {
+            shareTargetData = null
+            scope.launch { sendSharedPayload(data, currentFolderId) }
         }
     }
 
@@ -2231,6 +2262,38 @@ fun MainScreen(
                 }
             }
         )
+
+        // 外部分享：选择目标配置对话框
+        if (showShareTargetDialog) {
+            ShareTargetConfigDialog(
+                accounts = accounts,
+                currentConfig = currentConfig,
+                onDismiss = {
+                    showShareTargetDialog = false
+                    shareTargetData = null
+                    pendingShareTargetId = null
+                },
+                onConfirm = { target ->
+                    showShareTargetDialog = false
+                    val data = shareTargetData
+                    if (data != null) {
+                        val targetId = target.id
+                        if (targetId == currentConfig?.id) {
+                            // 目标就是当前配置：直接发送，无需切换
+                            pendingShareTargetId = null
+                            shareTargetData = null
+                            scope.launch { sendSharedPayload(data, currentFolderId) }
+                        } else {
+                            // 切到目标配置，切换完成后由 effect 发送
+                            pendingShareTargetId = targetId
+                            scope.launch {
+                                settingsRepository.switchAccount(targetId)
+                            }
+                        }
+                    }
+                }
+            )
+        }
 
         // 选择父文件夹 / 移入文件夹 对话框
         FolderActionDialogs(
@@ -8438,6 +8501,110 @@ fun ForwardToConfigDialog(
                     Text("取消")
                 }
             }
+        }
+    )
+}
+
+/** 外部分享进入时选择分享到哪个配置（含当前配置） */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShareTargetConfigDialog(
+    accounts: List<com.cloudchat.model.ServerConfig>,
+    currentConfig: com.cloudchat.model.ServerConfig?,
+    onDismiss: () -> Unit,
+    onConfirm: (com.cloudchat.model.ServerConfig) -> Unit
+) {
+    var selectedId by remember(currentConfig?.id) {
+        mutableStateOf(currentConfig?.id ?: accounts.firstOrNull()?.id)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Share, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("分享到配置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "选择要把内容发送到的配置账号：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 300.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(accounts) { account ->
+                        val isSelected = selectedId == account.id
+                        val displayName = account.name.ifBlank { account.username.ifBlank { "未命名配置" } }
+                        Card(
+                            onClick = { selectedId = account.id },
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                            ),
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                        if (account.id == currentConfig?.id) {
+                                            Surface(
+                                                shape = RoundedCornerShape(4.dp),
+                                                color = MaterialTheme.colorScheme.secondaryContainer
+                                            ) {
+                                                Text("当前", fontSize = 10.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp))
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = if (account.type == com.cloudchat.model.StorageType.S3) "${account.endpoint}/${account.bucket}" else account.serverPath,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                    )
+                                }
+                                RadioButton(selected = isSelected, onClick = { selectedId = account.id })
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    accounts.firstOrNull { it.id == selectedId }?.let { onConfirm(it) }
+                },
+                enabled = selectedId != null
+            ) {
+                Text("分享")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
 }
