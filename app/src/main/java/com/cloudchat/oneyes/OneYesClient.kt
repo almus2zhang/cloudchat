@@ -118,6 +118,17 @@ class OneYesClient(
     }
 
     /**
+     * 头像是每个客户端的本地个性化设置，不参与 OneYes 配置同步。
+     * - 推送云端时清除头像，避免把所有客户端的头像统一成推送方的头像。
+     * - 拉取/合并云端配置时保留本地头像，避免覆盖各客户端自己的头像。
+     */
+    private fun stripAvatar(acc: ServerConfig): ServerConfig = acc.copy(avatarUrl = "")
+
+    /** 合并远端配置时始终保留本地头像；云端新增项不带头像 */
+    private fun keepLocalAvatar(remote: ServerConfig, local: ServerConfig?): ServerConfig =
+        remote.copy(avatarUrl = local?.avatarUrl ?: "")
+
+    /**
      * 校验登录
      */
     suspend fun login(): Boolean = withContext(Dispatchers.IO) {
@@ -281,12 +292,13 @@ class OneYesClient(
             }
             if (idx >= 0) {
                 if (mergeStrategy == "remote_first") {
-                    // 云端覆盖本地，但保留本地现有 ID
-                    val localId = mergedAccounts[idx].id
-                    mergedAccounts[idx] = rAcc.copy(id = localId)
+                    // 云端覆盖本地，但保留本地现有 ID 与本地头像（头像按客户端各自保留）
+                    val localAcc = mergedAccounts[idx]
+                    mergedAccounts[idx] = keepLocalAvatar(rAcc, localAcc).copy(id = localAcc.id)
                 }
             } else {
-                mergedAccounts.add(rAcc)
+                // 云端新增项：也不带入云端头像，由各客户端自行设置
+                mergedAccounts.add(stripAvatar(rAcc))
             }
         }
 
@@ -366,8 +378,17 @@ class OneYesClient(
             throw IOException("云端尚无可用的配置")
         }
 
-        // 覆盖本地
-        remoteContent.accounts.forEach { settingsRepository.saveAccount(it) }
+        // 覆盖本地，但头像按客户端各自保留：用名称/地址等匹配到旧配置时沿用其头像
+        val localAccounts = settingsRepository.accounts.first()
+        remoteContent.accounts.forEach { rAcc ->
+            val matchedLocal = localAccounts.firstOrNull { lAcc ->
+                lAcc.id == rAcc.id ||
+                (lAcc.name.isNotBlank() && lAcc.name == rAcc.name) ||
+                (lAcc.webDavUrl.isNotBlank() && lAcc.webDavUrl == rAcc.webDavUrl) ||
+                (lAcc.endpoint.isNotBlank() && lAcc.endpoint == rAcc.endpoint)
+            }
+            settingsRepository.saveAccount(keepLocalAvatar(rAcc, matchedLocal))
+        }
         if (remoteContent.categories.isNotEmpty()) {
             settingsRepository.saveCategories(remoteContent.categories)
         }
@@ -482,7 +503,7 @@ class OneYesClient(
                 check("secretKey", "S3 SecretKey", matchedLocal.secretKey, rAcc.secretKey, isSecret = true)
                 check("diaryBaseUrl", "日记根地址", matchedLocal.diaryBaseUrl, rAcc.diaryBaseUrl)
                 check("shareBaseUrl", "分享根地址", matchedLocal.shareBaseUrl, rAcc.shareBaseUrl)
-                check("avatarUrl", "头像地址", matchedLocal.avatarUrl, rAcc.avatarUrl)
+                // 头像为各客户端本地设置，不参与对比与同步
                 check("messageTemplate", "消息模板", matchedLocal.messageTemplate, rAcc.messageTemplate)
 
                 accountDiffs.add(
@@ -575,11 +596,13 @@ class OneYesClient(
         diffResult.accounts.forEach { item ->
             if (selectedAccountKeys.contains(item.key) && item.remoteAccount != null) {
                 if (item.status == ConfigDiffStatus.REMOTE_NEW) {
-                    settingsRepository.saveAccount(item.remoteAccount)
+                    // 云端新增项不带头像
+                    settingsRepository.saveAccount(stripAvatar(item.remoteAccount))
                     appliedCount++
                 } else if (item.status == ConfigDiffStatus.MODIFIED || item.status == ConfigDiffStatus.IDENTICAL) {
+                    // 保留本地头像，只同步其它字段
                     val localId = item.matchedLocalId ?: item.remoteAccount.id
-                    val toSave = item.remoteAccount.copy(id = localId)
+                    val toSave = keepLocalAvatar(item.remoteAccount, item.localAccount).copy(id = localId)
                     settingsRepository.saveAccount(toSave)
                     appliedCount++
                 }
@@ -619,11 +642,13 @@ class OneYesClient(
 
         val accountsArr = JsonArray()
         content.accounts.forEach { acc ->
-            val obj = gson.toJsonTree(acc).asJsonObject
-            // 确保 avatar 和 avatarUrl 双向兼容 Web 和 Android
-            val av = if (acc.avatarUrl.isNotBlank()) acc.avatarUrl else ""
-            obj.addProperty("avatarUrl", av)
-            obj.addProperty("avatar", av)
+            // 头像属于每个客户端的本地个性化设置，不随配置同步到云端，
+            // 否则某个客户端推送后会把所有客户端的头像变成同一个。
+            val safeAcc = stripAvatar(acc)
+            val obj = gson.toJsonTree(safeAcc).asJsonObject
+            // 兼容 Web/Android：两个字段都写空值，接收端不会误读旧头像
+            obj.addProperty("avatarUrl", "")
+            obj.addProperty("avatar", "")
             accountsArr.add(obj)
         }
         root.add("accounts", accountsArr)
