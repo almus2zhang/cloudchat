@@ -62,15 +62,14 @@ object NetworkUtils {
 
             val sniSocketFactory = SniSSLSocketFactory(sslContext.socketFactory)
 
-            val tlsSpec = okhttp3.ConnectionSpec.Builder(okhttp3.ConnectionSpec.COMPATIBLE_TLS)
-                .allEnabledTlsVersions()
-                .allEnabledCipherSuites()
-                .build()
-
             val authInterceptor = createAuthInterceptor()
 
+            // 注意：不要用 allEnabledCipherSuites()/allEnabledTlsVersions() 强行开启所有加密套件，
+            // 否则 ClientHello 会带上几十个（含废弃的）套件，很多反代（Nginx/Lucky/Caddy 等）会
+            // 因加密套件列表过大或包含不支持的套件而直接中断握手，表现为 SSLHandshakeException。
+            // 使用 COMPATIBLE_TLS（TLS 1.0~1.2 + 兼容旧设备的加密套件）即可覆盖绝大多数服务器。
             return OkHttpClient.Builder()
-                .connectionSpecs(listOf(tlsSpec, okhttp3.ConnectionSpec.CLEARTEXT))
+                .connectionSpecs(listOf(okhttp3.ConnectionSpec.COMPATIBLE_TLS, okhttp3.ConnectionSpec.CLEARTEXT))
                 .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
                 .retryOnConnectionFailure(true)
                 .sslSocketFactory(sniSocketFactory, trustAllCerts[0] as X509TrustManager)

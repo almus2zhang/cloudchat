@@ -49,6 +49,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -512,7 +513,6 @@ fun MainScreen(
     val mediaSyncProgress by chatRepository.mediaSyncProgress.collectAsState()
     val autoDownloadLimit = currentConfig?.autoDownloadLimit ?: (5 * 1024 * 1024L)
     
-    var inputText by remember { mutableStateOf("") }
     var isVoiceMode by remember { mutableStateOf(false) }
     var folderStack by remember { mutableStateOf(listOf<String>()) }
     val currentFolderId = folderStack.lastOrNull()
@@ -529,6 +529,20 @@ fun MainScreen(
     var viewOnlyPrivacyItems by remember { mutableStateOf(false) }
     var showChangePrivacyPasswordDialog by remember { mutableStateOf(false) }
     val sharedPrefs = remember { context.getSharedPreferences("cloudchat_privacy", android.content.Context.MODE_PRIVATE) }
+
+    // 输入框草稿：按「账号 + 文件夹」分别暂存，旋转屏幕或进程被回收后都能恢复未发送的文字
+    val draftKey = "draft_${currentConfig?.id ?: "default"}_${currentFolderId ?: "root"}"
+    val initialDraft = remember(currentConfig?.id, currentFolderId) {
+        sharedPrefs.getString(draftKey, "") ?: ""
+    }
+    var inputText by rememberSaveable(currentConfig?.id, currentFolderId) { mutableStateOf(initialDraft) }
+
+    LaunchedEffect(inputText) {
+        val key = draftKey
+        if (inputText.isBlank()) sharedPrefs.edit().remove(key).apply()
+        else sharedPrefs.edit().putString(key, inputText).apply()
+    }
+
     var privacyPin by remember { mutableStateOf(sharedPrefs.getString("pin", "1234") ?: "1234") }
     var deleteSourceAfterSend by remember { mutableStateOf(sharedPrefs.getBoolean("delete_source_after_send", false)) }
     val appMode by settingsRepository.appMode.collectAsState(initial = com.cloudchat.model.AppMode.NOT_SET)

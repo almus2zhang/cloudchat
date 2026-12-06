@@ -50,6 +50,11 @@ class ChatRepository(private val context: Context) {
         const val TOTP_SECRET = "CLOUDSYNC2FA2222"
         const val TOTP_STEP = 30000L // 30 seconds
 
+        // ===== 弱网发送加固参数 =====
+        private const val MAX_AUTO_RETRY_TIMES = 5      // 单条消息最多自动重发次数
+        private const val UPLOAD_STALL_TIMEOUT_MS = 90_000L  // 上传中「无进度」多久判卡死（慢网有进度则不受限）
+        private const val QUEUED_SEND_TIMEOUT_MS = 300_000L  // 排队迟迟拿不到上传锁的兜底超时
+
         fun getSafeAvatarFileName(username: String): String {
             val clean = username.trim().ifEmpty { "user" }
             val isPureAscii = clean.all { it.code in 32..126 }
@@ -156,15 +161,70 @@ class ChatRepository(private val context: Context) {
     // history 同步防抖：已有一个待执行/执行中的同步时，新请求只置位不重复排队
     private val historySyncRequested = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    // 弱网自动重试：记录每条失败消息已重试次数与下次可重试时间（指数退避），以及用户主动取消的名单
+    private val autoRetryAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val autoRetryNextAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val cancelledUploadIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // 上传中最后一次有效进度时间：用于区分「慢速但有进度」与「真卡死」
+    private val lastUploadProgressAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     fun cancelUpload(messageId: String) {
         activeUploadJobs[messageId]?.cancel()
         activeUploadJobs.remove(messageId)
         uploadStartedAt.remove(messageId)
         sendStartedAt.remove(messageId)
+        cancelledUploadIds.add(messageId)   // 用户主动取消，不再自动重试
+        autoRetryAttempts.remove(messageId)
+        autoRetryNextAt.remove(messageId)
+        lastUploadProgressAt.remove(messageId)
         _uploadProgress.update { it - messageId }
         scope.launch {
             updateMessageStatus(messageId, com.cloudchat.model.MessageStatus.FAILED)
         }
+    }
+
+    /**
+     * 安排一条失败消息的自动重试（指数退避）。
+     * - 网络不可达时不计入次数，延后重试，避免离线期间空耗次数。
+     * - 达到最大次数或用户已取消则放弃，保留 FAILED 供用户手动重发。
+     */
+    private fun scheduleAutoRetry(messageId: String, cause: Throwable? = null) {
+        if (cancelledUploadIds.contains(messageId)) return
+        val already = _messages.value.firstOrNull { it.id == messageId }?.isOutgoing == true
+        if (!already) return
+        val attempt = (autoRetryAttempts[messageId] ?: 0) + 1
+        if (attempt > MAX_AUTO_RETRY_TIMES) {
+            Log.w("ChatRepository", "Auto retry exhausted for $messageId (${cause?.message ?: "unknown"})")
+            autoRetryAttempts.remove(messageId)
+            autoRetryNextAt.remove(messageId)
+            return
+        }
+        autoRetryAttempts[messageId] = attempt
+        // 2s, 4s, 8s, 16s, 32s 退避
+        val backoff = 2000L * (1L shl (attempt - 1))
+        val whenToRetry = System.currentTimeMillis() + backoff
+        autoRetryNextAt[messageId] = whenToRetry
+        Log.w("ChatRepository", "Scheduled auto retry #$attempt for $messageId in ${backoff}ms (${cause?.javaClass?.simpleName}: ${cause?.message})")
+        scope.launch(Dispatchers.IO) {
+            delay(backoff)
+            val msg = _messages.value.firstOrNull { it.id == messageId }
+            if (msg == null || msg.status != com.cloudchat.model.MessageStatus.FAILED || cancelledUploadIds.contains(messageId)) return@launch
+            // 网络不可达：回退本次计数（离线不消耗重试机会），稍后由同步循环再检查
+            val reachable = try { storageProvider?.isReachable() == true } catch (e: Exception) { false }
+            if (!reachable) {
+                autoRetryAttempts[messageId] = (autoRetryAttempts[messageId] ?: 1) - 1
+                autoRetryNextAt[messageId] = System.currentTimeMillis() + 15_000L
+                return@launch
+            }
+            autoRetryNextAt.remove(messageId)
+            resendMessage(messageId)
+        }
+    }
+
+    /** 记录一次有效上传进度，刷新活跃时间（供卡顿检测使用） */
+    private fun markUploadProgress(messageId: String, progress: Int) {
+        lastUploadProgressAt[messageId] = System.currentTimeMillis()
+        _uploadProgress.update { it + (messageId to progress) }
     }
 
     private fun getLocalHistoryFile(accountId: String): File {
@@ -584,6 +644,15 @@ class ChatRepository(private val context: Context) {
     suspend fun updateConfig(config: ServerConfig, appMode: com.cloudchat.model.AppMode) {
         val oldConfig = currentConfig
         currentConfig = config
+        // 切换账号：清空上一账号的发送重试状态，避免旧消息重试到新账号的存储上
+        if (oldConfig?.id != config.id) {
+            autoRetryAttempts.clear()
+            autoRetryNextAt.clear()
+            cancelledUploadIds.clear()
+            lastUploadProgressAt.clear()
+            sendStartedAt.clear()
+            uploadStartedAt.clear()
+        }
         if (config.type == com.cloudchat.model.StorageType.WEBDAV) {
             val user = config.webDavUser ?: ""
             val pass = config.webDavPass ?: ""
@@ -669,8 +738,32 @@ class ChatRepository(private val context: Context) {
                 refreshHistoryFromCloud(force = true)
             }
         }
+        // 进程重启/回到前台后：把本地缓存里遗留的 FAILED 消息重新纳入自动重试队列
+        scope.launch(Dispatchers.IO) {
+            delay(3000L) // 给云端首次刷新留时间，避免与 refreshHistoryFromCloud 竞争
+            resumeFailedUploads()
+        }
         scope.launch { uploadLoginLog(config) }
         startSyncLoop()
+    }
+
+    /** 进程重启后重新接管本地遗留的 FAILED 消息（最多补发 MAX_AUTO_RETRY_TIMES 次，避免无限循环） */
+    private suspend fun resumeFailedUploads() = withContext(Dispatchers.IO) {
+        val failed = _messages.value.filter { it.isOutgoing && it.status == MessageStatus.FAILED }
+        if (failed.isEmpty()) return@withContext
+        val reachable = try { storageProvider?.isReachable() == true } catch (e: Exception) { false }
+        if (!reachable) {
+            Log.w("ChatRepository", "Skip resuming ${failed.size} failed messages: server unreachable")
+            return@withContext
+        }
+        failed.forEach { msg ->
+            // 重置计数，让进程重启后有新一轮完整的重试机会
+            autoRetryAttempts.remove(msg.id)
+            autoRetryNextAt.remove(msg.id)
+            cancelledUploadIds.remove(msg.id)
+            Log.d("ChatRepository", "Resume failed upload on startup: ${msg.id}")
+            scheduleAutoRetry(msg.id, java.io.IOException("Resume after restart"))
+        }
     }
 
     private suspend fun ensureAvatarUploaded(config: ServerConfig, provider: com.cloudchat.storage.StorageProvider) = withContext(Dispatchers.IO) {
@@ -793,22 +886,24 @@ class ChatRepository(private val context: Context) {
             while (isActive) {
                 delay(_syncInterval.value)
                 try {
-                    // SENDING 超时检测（两级）：
-                    // 1) 正在上传（uploadStartedAt 有记录）：30 秒未完成 → FAILED
-                    // 2) 排队兜底（sendStartedAt 有记录但 uploadStartedAt 无记录）：3 分钟仍未开始 → FAILED
+                    // SENDING 超时检测（弱网加固，两级）：
+                    // 1) 正在上传：以「最后一次有效进度」为准，90 秒无任何进度才判卡死（慢速但持续有进度不会被误杀）
+                    // 2) 排队兜底（sendStartedAt 有记录但 uploadStartedAt 无记录）：5 分钟仍未开始 → FAILED
                     val now = System.currentTimeMillis()
                     val timedOutIds = mutableSetOf<String>()
-                    uploadStartedAt.entries.forEach { (id, start) ->
-                        if (now - start > 30_000L) timedOutIds.add(id)
+                    uploadStartedAt.entries.forEach { (id, _) ->
+                        val lastProgress = lastUploadProgressAt[id] ?: (uploadStartedAt[id] ?: now)
+                        if (now - lastProgress > UPLOAD_STALL_TIMEOUT_MS) timedOutIds.add(id)
                     }
                     sendStartedAt.entries.forEach { (id, start) ->
-                        if (now - start > 180_000L && !uploadStartedAt.containsKey(id)) {
+                        if (now - start > QUEUED_SEND_TIMEOUT_MS && !uploadStartedAt.containsKey(id)) {
                             timedOutIds.add(id)
                         }
                     }
                     if (timedOutIds.isNotEmpty()) {
                         uploadStartedAt.keys.removeAll(timedOutIds)
                         sendStartedAt.keys.removeAll(timedOutIds)
+                        lastUploadProgressAt.keys.removeAll(timedOutIds)
                         // 取消仍在进行的上传，避免上传完成后把 FAILED 状态覆盖回 SUCCESS
                         timedOutIds.forEach { id ->
                             activeUploadJobs.remove(id)?.cancel()
@@ -818,6 +913,20 @@ class ChatRepository(private val context: Context) {
                                 if (msg.status == MessageStatus.SENDING && msg.id in timedOutIds) {
                                     msg.copy(status = MessageStatus.FAILED)
                                 } else msg
+                            }
+                        }
+                        // 卡死的消息交给自动重试队列接管
+                        timedOutIds.forEach { scheduleAutoRetry(it, java.io.IOException("Upload stalled (no progress for ${UPLOAD_STALL_TIMEOUT_MS / 1000}s)")) }
+                    }
+
+                    // 检查到期的自动重试（离线期间被延后的消息）
+                    autoRetryNextAt.entries.toList().forEach { (id, nextAt) ->
+                        if (nextAt <= now) {
+                            val msg = _messages.value.firstOrNull { it.id == id }
+                            if (msg?.status == MessageStatus.FAILED && !cancelledUploadIds.contains(id)) {
+                                scheduleAutoRetry(id, java.io.IOException("Deferred retry due"))
+                            } else {
+                                autoRetryNextAt.remove(id)
                             }
                         }
                     }
@@ -1099,7 +1208,7 @@ class ChatRepository(private val context: Context) {
                                         fileSize,
                                         onProgress = { progress ->
                                             val overallProgress = ((currentPartIdx * 100) / totalChunks) + (progress / totalChunks)
-                                            _uploadProgress.update { it + (newMessage.id to overallProgress) }
+                                            markUploadProgress(newMessage.id, overallProgress)
                                         }
                                     )
                                 }
@@ -1130,7 +1239,7 @@ class ChatRepository(private val context: Context) {
                                 chunkFile.inputStream().use { partIn ->
                                     provider.uploadFile(partIn, partName, contentType, partLength) { progress ->
                                         val overallProgress = ((currentPartIdx * 100) / totalChunks) + (progress / totalChunks)
-                                        _uploadProgress.update { it + (newMessage.id to overallProgress) }
+                                        markUploadProgress(newMessage.id, overallProgress)
                                     }
                                 }
                                 chunkFile.delete()
@@ -1139,7 +1248,7 @@ class ChatRepository(private val context: Context) {
                         } else {
                             val actualLength = if (targetFile.exists()) targetFile.length() else fileSize
                             provider.uploadFile(streamToUpload, effectiveFileName!!, contentType, actualLength) { progress ->
-                                _uploadProgress.update { it + (newMessage.id to progress) }
+                                markUploadProgress(newMessage.id, progress)
                             }
                         }
                     }
@@ -1166,10 +1275,15 @@ class ChatRepository(private val context: Context) {
                 _uploadProgress.update { it - newMessage.id }
                 updateMessageStatus(newMessage.id, MessageStatus.FAILED)
                 config.id.let { saveLocalHistory(it) }
+                // 弱网自动重试（用户主动取消的不重试）
+                if (!cancelledUploadIds.contains(newMessage.id)) {
+                    scheduleAutoRetry(newMessage.id, e)
+                }
             } finally {
                 activeUploadJobs.remove(newMessage.id)
                 uploadStartedAt.remove(newMessage.id)
                 sendStartedAt.remove(newMessage.id)
+                lastUploadProgressAt.remove(newMessage.id)
             }
           }
         }
@@ -1202,6 +1316,13 @@ class ChatRepository(private val context: Context) {
         _messages.update { list ->
             list.map { if (it.id == messageId) it.copy(status = status, lastModified = now) else it }
         }
+        if (status == MessageStatus.SUCCESS) {
+            // 发送成功：清理重试状态，避免残留计数影响该消息后续操作
+            autoRetryAttempts.remove(messageId)
+            autoRetryNextAt.remove(messageId)
+            cancelledUploadIds.remove(messageId)
+            lastUploadProgressAt.remove(messageId)
+        }
         currentConfig?.id?.let { id ->
             scope.launch {
                 saveLocalHistory(id)
@@ -1213,7 +1334,9 @@ class ChatRepository(private val context: Context) {
     suspend fun resendMessage(messageId: String) {
         val msg = _messages.value.find { it.id == messageId } ?: return
         val provider = storageProvider ?: return
-        
+
+        // 用户手动重发 = 重新纳入自动重试体系
+        cancelledUploadIds.remove(messageId)
         updateMessageStatus(messageId, MessageStatus.SENDING)
         sendStartedAt[messageId] = System.currentTimeMillis()
 
@@ -1258,7 +1381,7 @@ class ChatRepository(private val context: Context) {
                                 }
                                 val length = if (targetFile.exists()) targetFile.length() else msg.fileSize
                                 provider.uploadFile(stream, fileName, contentType, length) { progress ->
-                                    _uploadProgress.update { it + (messageId to progress) }
+                                    markUploadProgress(messageId, progress)
                                 }
                             }
                             updateMessageStatus(messageId, MessageStatus.SUCCESS)
@@ -1270,10 +1393,14 @@ class ChatRepository(private val context: Context) {
                     _uploadProgress.update { it - messageId }
                     updateMessageStatus(messageId, MessageStatus.FAILED)
                     currentConfig?.id?.let { saveLocalHistory(it) }
+                    if (!cancelledUploadIds.contains(messageId)) {
+                        scheduleAutoRetry(messageId, e)
+                    }
                 } finally {
                     activeUploadJobs.remove(messageId)
                     uploadStartedAt.remove(messageId)
                     sendStartedAt.remove(messageId)
+                    lastUploadProgressAt.remove(messageId)
                 }
             }
         }
