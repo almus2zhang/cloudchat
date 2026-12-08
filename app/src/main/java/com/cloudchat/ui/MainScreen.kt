@@ -3190,18 +3190,24 @@ fun rememberAvatarUrl(
     chatRepository: ChatRepository,
     currentConfig: com.cloudchat.model.ServerConfig? = null
 ): String? {
+    val matchesCurrentUser = isOutgoing || (!senderName.isNullOrEmpty() && senderName == currentConfig?.username)
     val avatarName = rawAvatar?.ifEmpty { null }
-        ?: if (isOutgoing) currentConfig?.avatarUrl?.ifEmpty { null } else null
+        ?: if (matchesCurrentUser) currentConfig?.avatarUrl?.ifEmpty { null } else null
 
     if (avatarName == null) return null
     if (avatarName.startsWith("http://") || avatarName.startsWith("https://") || avatarName.startsWith("file://") || avatarName.startsWith("data:") || avatarName.startsWith("content://")) {
         return avatarName
     }
 
+    val retryEpoch by chatRepository.avatarRetryEpoch.collectAsState()
     var resolvedUrl by remember(avatarName) { mutableStateOf<String?>(null) }
-    LaunchedEffect(avatarName) {
-        val path = chatRepository.resolveAvatarPath(avatarName)
-        resolvedUrl = path
+    LaunchedEffect(avatarName, retryEpoch) {
+        if (resolvedUrl == null) {
+            val path = chatRepository.resolveAvatarPath(avatarName, currentConfig)
+            if (path != null) {
+                resolvedUrl = path
+            }
+        }
     }
     return resolvedUrl
 }

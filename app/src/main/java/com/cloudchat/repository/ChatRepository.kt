@@ -117,6 +117,32 @@ class ChatRepository(private val context: Context) {
     /** 文件已成功上传后，待删除的源文件 URI（图库需经用户授权确认才可删）。 */
     val sourceReadyToDelete = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val isServerConnected = _isServerConnected.asStateFlow()
+
+    // 头像解析重试世代号：当 storageProvider 初始化完成、网络恢复或新头像上传后递增，驱动 UI 重新解析未命中的头像
+    private val _avatarRetryEpoch = MutableStateFlow(0)
+    val avatarRetryEpoch = _avatarRetryEpoch.asStateFlow()
+    private val avatarDownloadLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+
+    private fun bumpAvatarRetryEpoch() {
+        _avatarRetryEpoch.value = _avatarRetryEpoch.value + 1
+    }
+
+    private fun getAvatarDir(): File {
+        val dir = File(context.filesDir, "avatars")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    private fun isValidImageFile(file: File): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        return try {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            opts.outWidth > 0 && opts.outHeight > 0
+        } catch (e: Exception) {
+            false
+        }
+    }
     
     // 服务器 history 异常事件：需要用户选择操作
     data class HistoryConflictEvent(
@@ -311,52 +337,73 @@ class ChatRepository(private val context: Context) {
         }
     }
 
-    suspend fun resolveAvatarPath(avatarName: String?): String? = withContext(Dispatchers.IO) {
+    private fun buildProviderForConfig(cfg: ServerConfig): StorageProvider {
+        return if (cfg.type == com.cloudchat.model.StorageType.S3) {
+            S3StorageProvider(cfg, cfg.saveDir)
+        } else {
+            WebDavStorageProvider(cfg, cfg.saveDir, false)
+        }
+    }
+
+    suspend fun resolveAvatarPath(avatarName: String?, overrideConfig: ServerConfig? = null): String? = withContext(Dispatchers.IO) {
         if (avatarName.isNullOrEmpty()) return@withContext null
         if (avatarName.startsWith("http://") || avatarName.startsWith("https://") || avatarName.startsWith("content://") || avatarName.startsWith("file://") || avatarName.startsWith("data:")) {
             return@withContext avatarName
         }
 
         val safeName = avatarName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val avatarDir = File(context.cacheDir, "avatars")
-        if (!avatarDir.exists()) avatarDir.mkdirs()
-
+        val avatarDir = getAvatarDir()
         val localFile = File(avatarDir, safeName)
-        if (localFile.exists() && localFile.length() > 0) {
+
+        if (isValidImageFile(localFile)) {
             return@withContext "file://${localFile.absolutePath}"
+        } else if (localFile.exists()) {
+            try { localFile.delete() } catch (_: Exception) {}
         }
 
-        try {
-            val provider = storageProvider
+        val lock = avatarDownloadLocks.getOrPut(safeName) { Mutex() }
+        lock.withLock {
+            // 拿到锁后二次检查，避免同一屏多条消息重复下载或踩踏临时文件
+            if (isValidImageFile(localFile)) {
+                return@withContext "file://${localFile.absolutePath}"
+            }
+
+            val provider: StorageProvider? = when {
+                overrideConfig != null && (storageProvider == null || overrideConfig.id != currentConfig?.id || overrideConfig.saveDir != currentConfig?.saveDir || overrideConfig.serverPath != currentConfig?.serverPath) -> {
+                    try { buildProviderForConfig(overrideConfig) } catch (_: Exception) { storageProvider }
+                }
+                storageProvider != null -> storageProvider
+                currentConfig != null -> try { buildProviderForConfig(currentConfig!!) } catch (_: Exception) { null }
+                else -> null
+            }
+
             if (provider != null) {
-                val tmpFile = File(avatarDir, "${safeName}.tmp")
-                if (tmpFile.exists()) tmpFile.delete()
-                provider.downloadFile(avatarName, tmpFile, null)
-                if (tmpFile.exists() && tmpFile.length() > 0) {
-                    tmpFile.renameTo(localFile)
-                    return@withContext "file://${localFile.absolutePath}"
+                val tmpFile = File(avatarDir, "${safeName}.${System.nanoTime()}.tmp")
+                try {
+                    provider.downloadFile(avatarName, tmpFile, null)
+                    if (isValidImageFile(tmpFile)) {
+                        if (!tmpFile.renameTo(localFile)) {
+                            tmpFile.copyTo(localFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                        return@withContext "file://${localFile.absolutePath}"
+                    }
+                } catch (e: Exception) {
+                    Log.w("ChatRepository", "Failed to download avatar $avatarName (will fallback visually without overwriting)", e)
+                } finally {
+                    if (tmpFile.exists()) {
+                        try { tmpFile.delete() } catch (_: Exception) {}
+                    }
                 }
             }
-        } catch (e: Exception) {
-            Log.w("ChatRepository", "Failed to download avatar $avatarName", e)
         }
 
-        // 兜底：如果服务器下载 404 或无记录，自动生成首字母 Canvas Bitmap 存到本地并尝试静默上传补全
-        try {
-            val fallbackName = avatarName.replace(Regex("^avatar_*"), "").replace(".jpg", "").ifEmpty { "User" }
-            val fallbackBmp = generateInitialAvatarBitmap(fallbackName)
-            localFile.outputStream().use { out ->
-                fallbackBmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-            }
-            storageProvider?.uploadFile(localFile.inputStream(), safeName, "image/jpeg", localFile.length(), null)
-            return@withContext "file://${localFile.absolutePath}"
-        } catch (e: Exception) {
-            Log.w("ChatRepository", "Failed to generate fallback avatar", e)
-        }
-
+        // 下载失败或暂无网络时绝不生成假首字母文件写入本地或上传覆盖服务器，
+        // 返回 null 交由 UI 层纯视觉展示用户名首字母，并在网络恢复后可自动重试下载真头像。
         null
     }
 
+    // 仅供导出静态网页日记 (diary/*/assets) 在无头像文件时生成独立静态资源，绝不用于主聊天头像缓存或主目录上传
     private fun generateInitialAvatarBitmap(name: String): Bitmap {
         val initial = (name.trim().firstOrNull() ?: 'U').uppercaseChar().toString()
         val bitmap = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
@@ -407,27 +454,26 @@ class ChatRepository(private val context: Context) {
             val cropped = Bitmap.createBitmap(originalBitmap, sx, sy, side, side)
             val scaled = Bitmap.createScaledBitmap(cropped, maxSide, maxSide, true)
 
-            val avatarDir = File(context.cacheDir, "avatars")
-            if (!avatarDir.exists()) avatarDir.mkdirs()
+            val avatarDir = getAvatarDir()
             val localFile = File(avatarDir, avatarFileName)
 
             java.io.FileOutputStream(localFile).use { out ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
             }
 
-            val provider = if (config.type == com.cloudchat.model.StorageType.S3) {
-                S3StorageProvider(config, config.saveDir)
-            } else {
-                WebDavStorageProvider(config, config.saveDir, false)
+            try {
+                val provider = buildProviderForConfig(config)
+                localFile.inputStream().use { input ->
+                    provider.uploadFile(input, avatarFileName, "image/jpeg", localFile.length(), null)
+                }
+            } catch (uploadErr: Exception) {
+                Log.w("ChatRepository", "Avatar saved locally ($avatarFileName), remote upload deferred: ${uploadErr.message}")
             }
 
-            localFile.inputStream().use { input ->
-                provider.uploadFile(input, avatarFileName, "image/jpeg", localFile.length(), null)
-            }
-
+            bumpAvatarRetryEpoch()
             return@withContext avatarFileName
         } catch (e: Exception) {
-            Log.e("ChatRepository", "Failed to upload avatar", e)
+            Log.e("ChatRepository", "Failed to save/upload custom avatar", e)
             null
         }
     }
@@ -442,33 +488,33 @@ class ChatRepository(private val context: Context) {
             val cropped = Bitmap.createBitmap(bitmap, sx, sy, side, side)
             val scaled = Bitmap.createScaledBitmap(cropped, maxSide, maxSide, true)
 
-            val avatarDir = File(context.cacheDir, "avatars")
-            if (!avatarDir.exists()) avatarDir.mkdirs()
+            val avatarDir = getAvatarDir()
             val localFile = File(avatarDir, avatarFileName)
 
             java.io.FileOutputStream(localFile).use { out ->
                 scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
             }
 
-            val provider = if (config.type == com.cloudchat.model.StorageType.S3) {
-                S3StorageProvider(config, config.saveDir)
-            } else {
-                WebDavStorageProvider(config, config.saveDir, false)
+            try {
+                val provider = buildProviderForConfig(config)
+                localFile.inputStream().use { input ->
+                    provider.uploadFile(input, avatarFileName, "image/jpeg", localFile.length(), null)
+                }
+            } catch (uploadErr: Exception) {
+                Log.w("ChatRepository", "Preset avatar saved locally ($avatarFileName), remote upload deferred: ${uploadErr.message}")
             }
 
-            localFile.inputStream().use { input ->
-                provider.uploadFile(input, avatarFileName, "image/jpeg", localFile.length(), null)
-            }
-
+            bumpAvatarRetryEpoch()
             return@withContext avatarFileName
         } catch (e: Exception) {
-            Log.e("ChatRepository", "Failed to upload avatar from bitmap", e)
+            Log.e("ChatRepository", "Failed to save/upload avatar from bitmap", e)
             null
         }
     }
 
     suspend fun updateProfileAvatar(newAvatarUrl: String) = withContext(Dispatchers.IO) {
         // Profile avatar changes only apply to new messages created going forward. Historical messages retain their original avatar.
+        bumpAvatarRetryEpoch()
     }
 
     suspend fun downloadFileToCache(messageId: String, fileName: String, remoteUrl: String): File? {
@@ -685,6 +731,7 @@ class ChatRepository(private val context: Context) {
         } else {
             WebDavStorageProvider(config, dataDir, useSafeClient)
         }
+        bumpAvatarRetryEpoch()
 
         // Ensure the data directory exists (creates subfolder on WebDAV if missing)
         scope.launch {
@@ -735,6 +782,10 @@ class ChatRepository(private val context: Context) {
             // 初次启动或仅修改配置字段（密码/URL等）：加载本地缓存并刷新
             loadLocalHistory(config.id)
             scope.launch(Dispatchers.IO) {
+                val provider = storageProvider
+                if (provider != null) {
+                    ensureAvatarUploaded(config, provider)
+                }
                 refreshHistoryFromCloud(force = true)
             }
         }
@@ -769,14 +820,12 @@ class ChatRepository(private val context: Context) {
     private suspend fun ensureAvatarUploaded(config: ServerConfig, provider: com.cloudchat.storage.StorageProvider) = withContext(Dispatchers.IO) {
         try {
             var avatarName = config.avatarUrl
-            val safeUsername = config.username.ifEmpty { "User" }
+            if (avatarName.isBlank()) {
+                // 未设置头像时保持为空，由 UI 层纯视觉显示首字母，绝不凭空生成假图片文件写回配置或上传
+                return@withContext
+            }
 
-            if (avatarName.isBlank() || avatarName.startsWith("content://") || avatarName.startsWith("file://") || avatarName.startsWith("http")) {
-                val newFileName = "avatar____${System.currentTimeMillis()}.jpg"
-                val avatarDir = File(context.cacheDir, "avatars")
-                if (!avatarDir.exists()) avatarDir.mkdirs()
-                val localFile = File(avatarDir, newFileName)
-
+            if (avatarName.startsWith("content://") || avatarName.startsWith("file://") || avatarName.startsWith("http")) {
                 var bmp: Bitmap? = null
                 if (avatarName.startsWith("content://") || avatarName.startsWith("file://")) {
                     try {
@@ -792,9 +841,14 @@ class ChatRepository(private val context: Context) {
                     } catch (e: Exception) {}
                 }
 
+                // 若网络或文件暂时不可读（bmp == null），绝不用生成的首字母图替换原配置，保留原 URL 下次再试
                 if (bmp == null) {
-                    bmp = generateInitialAvatarBitmap(safeUsername)
+                    return@withContext
                 }
+
+                val newFileName = "avatar____${System.currentTimeMillis()}.jpg"
+                val avatarDir = getAvatarDir()
+                val localFile = File(avatarDir, newFileName)
 
                 val maxSide = 128
                 val side = Math.min(bmp.width, bmp.height)
@@ -809,7 +863,7 @@ class ChatRepository(private val context: Context) {
 
                 avatarName = newFileName
                 val updated = currentConfig?.copy(avatarUrl = avatarName)
-                if (updated != null) {
+                if (updated != null && updated.id == config.id) {
                     currentConfig = updated
                     try {
                         com.cloudchat.repository.SettingsRepository(context).saveAccount(updated)
@@ -818,33 +872,49 @@ class ChatRepository(private val context: Context) {
             }
 
             val safeName = avatarName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val avatarDir = File(context.cacheDir, "avatars")
+            val avatarDir = getAvatarDir()
             val localFile = File(avatarDir, safeName)
-            val checkTmp = File(avatarDir, "check_${safeName}.tmp")
-            if (checkTmp.exists()) checkTmp.delete()
 
+            // 仅在服务器明确可连通时检查同步头像，避免弱网/断网误判
+            val reachable = try { provider.isReachable() } catch (_: Exception) { false }
+            if (!reachable) return@withContext
+
+            val checkTmp = File(avatarDir, "check_${safeName}.${System.nanoTime()}.tmp")
             var existsOnServer = false
             try {
                 provider.downloadFile(avatarName, checkTmp, null)
-                if (checkTmp.exists() && checkTmp.length() > 0) {
+                if (isValidImageFile(checkTmp)) {
                     existsOnServer = true
-                    checkTmp.delete()
-                }
-            } catch (e: Exception) {}
-
-            if (!existsOnServer) {
-                if (!localFile.exists() || localFile.length() == 0L) {
-                    val fallbackBmp = generateInitialAvatarBitmap(safeUsername)
-                    localFile.parentFile?.mkdirs()
-                    localFile.outputStream().use { out ->
-                        fallbackBmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                    // 如果本地尚无该真实头像文件，顺便落盘持久化保存
+                    if (!isValidImageFile(localFile)) {
+                        if (!checkTmp.renameTo(localFile)) {
+                            checkTmp.copyTo(localFile, overwrite = true)
+                            checkTmp.delete()
+                        }
+                        bumpAvatarRetryEpoch()
                     }
                 }
-                provider.uploadFile(localFile.inputStream(), avatarName, "image/jpeg", localFile.length(), null)
-                Log.i("ChatRepository", "Avatar auto uploaded to new server path: $avatarName")
+            } catch (e: Exception) {
+                // 服务器尚未存在该文件或拉取失败
+            } finally {
+                if (checkTmp.exists()) {
+                    try { checkTmp.delete() } catch (_: Exception) {}
+                }
+            }
+
+            // 仅当服务器上不存在且本地确实持有有效真实头像原图时，才将本地真实头像补传到服务器；绝不生成假图上传覆盖！
+            if (!existsOnServer && isValidImageFile(localFile)) {
+                val remoteTime = try { provider.getLastModified(avatarName) } catch (_: Exception) { -1L }
+                if (remoteTime == 0L) {
+                    localFile.inputStream().use { input ->
+                        provider.uploadFile(input, avatarName, "image/jpeg", localFile.length(), null)
+                    }
+                    Log.i("ChatRepository", "Real local avatar synced to server path: $avatarName")
+                    bumpAvatarRetryEpoch()
+                }
             }
         } catch (e: Exception) {
-            Log.w("ChatRepository", "Failed to check/upload avatar to new path", e)
+            Log.w("ChatRepository", "Failed to check/sync avatar to server path", e)
         }
     }
 
@@ -2151,7 +2221,11 @@ class ChatRepository(private val context: Context) {
             }
 
             saveLocalHistory(config.id)
+            val wasDisconnected = !_isServerConnected.value
             _isServerConnected.value = true
+            if (wasDisconnected || force) {
+                bumpAvatarRetryEpoch()
+            }
             conflictSuppressed.set(false)
             DebugLogger.log("Sync", "[Sync] 云端数据比对完成，当前内存有效消息数: ${_messages.value.size}")
         } catch (e: Exception) {
@@ -3287,10 +3361,10 @@ class ChatRepository(private val context: Context) {
                     Log.w("ChatRepository", "Failed to upload local URI avatar $avatarName", e)
                 }
             } else {
-                // 2. 检查本地缓存目录 (cacheDir/avatars/$safeName)
+                // 2. 检查本地持久化头像目录 (filesDir/avatars/$safeName)
                 val safeName = avatarName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val localCacheAvatar = File(File(context.cacheDir, "avatars"), safeName)
-                if (localCacheAvatar.exists() && localCacheAvatar.length() > 0) {
+                val localCacheAvatar = File(getAvatarDir(), safeName)
+                if (isValidImageFile(localCacheAvatar)) {
                     try {
                         uploadedAvatar = provider.uploadFileToPath(localCacheAvatar.inputStream(), "$targetAssetsDir/$cleanAvatar", contentType)
                     } catch (e: Exception) {
@@ -3320,9 +3394,12 @@ class ChatRepository(private val context: Context) {
             if (uploadedAvatar) {
                 avatarUrlMap[avatarName] = "assets/$cleanAvatar"
             } else {
-                // 4. 兜底：如果获取失败，动态生成首字母头像 JPG 文件并上传至 assets 目录
+                // 4. 兜底：仅针对导出的静态网页日记子目录 assets，用真实发送者名称生成静态头像资源
                 try {
-                    val initialName = avatarName.replace(Regex("^avatar_*"), "").replace(".jpg", "").ifEmpty { "User" }
+                    val matchedSender = effectiveMessages.firstOrNull { it.senderAvatar == avatarName }
+                        ?.let { it.senderName?.ifBlank { null } ?: it.sender }
+                        ?: if (config.avatarUrl == avatarName) config.username else null
+                    val initialName = (matchedSender ?: avatarName.replace(Regex("^avatar_*"), "").replace(".jpg", "")).ifEmpty { "User" }
                     val bmp = generateInitialAvatarBitmap(initialName)
                     val baos = java.io.ByteArrayOutputStream()
                     bmp.compress(Bitmap.CompressFormat.JPEG, 85, baos)

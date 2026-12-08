@@ -469,7 +469,7 @@ fun SettingsScreen(
                 Text("个人头像设置 (Avatar)", style = MaterialTheme.typography.titleMedium)
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val avatarSrc = rememberSettingsAvatarUrl(config.avatarUrl, config.username, repo)
+                    val avatarSrc = rememberSettingsAvatarUrl(config.avatarUrl, config.username, repo, config)
                     AsyncImage(
                         model = avatarSrc,
                         contentDescription = "Avatar",
@@ -820,13 +820,11 @@ fun SettingsScreen(
                                 val uriToUpload = pendingAvatarUri
                                 val avatarUrl = config.avatarUrl
                                 if (uriToUpload != null && avatarUrl.startsWith("content://")) {
-                                    val repo = com.cloudchat.repository.ChatRepository(context)
                                     val uploadedName = repo.uploadCustomAvatar(config, uriToUpload)
                                     if (!uploadedName.isNullOrEmpty()) {
                                         finalConfig = config.copy(avatarUrl = uploadedName)
                                     }
                                 } else if (!avatarUrl.startsWith("avatar_") && !avatarUrl.startsWith("avatar____") && avatarUrl.isNotEmpty()) {
-                                    val repo = com.cloudchat.repository.ChatRepository(context)
                                     try {
                                         val uploadedName = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                             val url = java.net.URL(avatarUrl)
@@ -1076,15 +1074,20 @@ fun AccountItem(
 }
 
 @Composable
-fun rememberSettingsAvatarUrl(rawAvatar: String?, username: String, repo: com.cloudchat.repository.ChatRepository): String {
+fun rememberSettingsAvatarUrl(
+    rawAvatar: String?,
+    username: String,
+    repo: com.cloudchat.repository.ChatRepository,
+    config: ServerConfig? = null
+): String {
     val fallback = "https://api.dicebear.com/7.x/bottts/png?seed=${Uri.encode(username.ifEmpty { "User" })}"
     val avatarName = rawAvatar?.ifEmpty { null } ?: return fallback
     if (avatarName.startsWith("http://") || avatarName.startsWith("https://") || avatarName.startsWith("file://") || avatarName.startsWith("data:") || avatarName.startsWith("content://")) {
         return avatarName
     }
-    var resolvedUrl by remember(avatarName) { mutableStateOf<String?>(null) }
-    LaunchedEffect(avatarName) {
-        resolvedUrl = repo.resolveAvatarPath(avatarName)
+    var resolvedUrl by remember(avatarName, config?.id, config?.saveDir, config?.serverPath) { mutableStateOf<String?>(null) }
+    LaunchedEffect(avatarName, config?.id, config?.saveDir, config?.serverPath) {
+        resolvedUrl = repo.resolveAvatarPath(avatarName, config)
     }
     return resolvedUrl ?: fallback
 }
