@@ -118,15 +118,27 @@ class OneYesClient(
     }
 
     /**
-     * 头像是每个客户端的本地个性化设置，不参与 OneYes 配置同步。
-     * - 推送云端时清除头像，避免把所有客户端的头像统一成推送方的头像。
-     * - 拉取/合并云端配置时保留本地头像，避免覆盖各客户端自己的头像。
+     * 用户昵称 (username) 与头像 (avatarUrl) 均为每个客户端的本地个性化设置，不参与 OneYes 配置同步与对比：
+     * - 推送云端时清除昵称与头像，避免把所有设备的昵称和头像统一成推送方的值。
+     * - 拉取/合并云端配置时保留本地昵称与本地头像。
+     * - 云端新增项落到本地时使用当前设备默认昵称 ("Android") 且不带云端头像。
      */
-    private fun stripAvatar(acc: ServerConfig): ServerConfig = acc.copy(avatarUrl = "")
+    private fun stripLocalPersonalFields(acc: ServerConfig): ServerConfig =
+        acc.copy(username = "", avatarUrl = "")
 
-    /** 合并远端配置时始终保留本地头像；云端新增项不带头像 */
-    private fun keepLocalAvatar(remote: ServerConfig, local: ServerConfig?): ServerConfig =
-        remote.copy(avatarUrl = local?.avatarUrl ?: "")
+    private fun initNewRemoteAccountForLocal(remote: ServerConfig): ServerConfig =
+        remote.copy(username = "Android", avatarUrl = "")
+
+    /** 合并远端配置时始终保留本地昵称与本地头像；若无本地匹配项则按新增项初始化本地默认昵称 */
+    private fun keepLocalPersonalFields(remote: ServerConfig, local: ServerConfig?): ServerConfig =
+        if (local != null) {
+            remote.copy(
+                username = local.username.ifBlank { "Android" },
+                avatarUrl = local.avatarUrl
+            )
+        } else {
+            initNewRemoteAccountForLocal(remote)
+        }
 
     /**
      * 校验登录
@@ -292,13 +304,13 @@ class OneYesClient(
             }
             if (idx >= 0) {
                 if (mergeStrategy == "remote_first") {
-                    // 云端覆盖本地，但保留本地现有 ID 与本地头像（头像按客户端各自保留）
+                    // 云端覆盖本地，但保留本地现有 ID、本地昵称与本地头像（昵称与头像均按客户端各自保留）
                     val localAcc = mergedAccounts[idx]
-                    mergedAccounts[idx] = keepLocalAvatar(rAcc, localAcc).copy(id = localAcc.id)
+                    mergedAccounts[idx] = keepLocalPersonalFields(rAcc, localAcc).copy(id = localAcc.id)
                 }
             } else {
-                // 云端新增项：也不带入云端头像，由各客户端自行设置
-                mergedAccounts.add(stripAvatar(rAcc))
+                // 云端新增项：赋予当前设备默认昵称且不带入云端头像
+                mergedAccounts.add(initNewRemoteAccountForLocal(rAcc))
             }
         }
 
@@ -378,7 +390,7 @@ class OneYesClient(
             throw IOException("云端尚无可用的配置")
         }
 
-        // 覆盖本地，但头像按客户端各自保留：用名称/地址等匹配到旧配置时沿用其头像
+        // 覆盖本地，但用户昵称与头像均按客户端各自保留：用名称/地址等匹配到旧配置时沿用本地昵称与头像
         val localAccounts = settingsRepository.accounts.first()
         remoteContent.accounts.forEach { rAcc ->
             val matchedLocal = localAccounts.firstOrNull { lAcc ->
@@ -387,7 +399,12 @@ class OneYesClient(
                 (lAcc.webDavUrl.isNotBlank() && lAcc.webDavUrl == rAcc.webDavUrl) ||
                 (lAcc.endpoint.isNotBlank() && lAcc.endpoint == rAcc.endpoint)
             }
-            settingsRepository.saveAccount(keepLocalAvatar(rAcc, matchedLocal))
+            val toSave = if (matchedLocal != null) {
+                keepLocalPersonalFields(rAcc, matchedLocal).copy(id = matchedLocal.id)
+            } else {
+                initNewRemoteAccountForLocal(rAcc)
+            }
+            settingsRepository.saveAccount(toSave)
         }
         if (remoteContent.categories.isNotEmpty()) {
             settingsRepository.saveCategories(remoteContent.categories)
@@ -472,9 +489,9 @@ class OneYesClient(
                 accountDiffs.add(
                     AccountDiffItem(
                         key = rKey,
-                        title = rAcc.name.ifBlank { rAcc.username.ifBlank { rAcc.webDavUrl.ifBlank { rAcc.endpoint.ifBlank { "未命名配置" } } } },
+                        title = rAcc.name.ifBlank { rAcc.saveDir.ifBlank { rAcc.webDavUrl.ifBlank { rAcc.endpoint.ifBlank { "未命名配置" } } } },
                         status = ConfigDiffStatus.REMOTE_NEW,
-                        remoteAccount = rAcc,
+                        remoteAccount = stripLocalPersonalFields(rAcc),
                         localAccount = null
                     )
                 )
@@ -490,7 +507,7 @@ class OneYesClient(
 
                 check("name", "配置名称", matchedLocal.name, rAcc.name)
                 check("type", "存储类型", matchedLocal.type.name, rAcc.type.name)
-                check("username", "显示昵称", matchedLocal.username, rAcc.username)
+                // 用户昵称 (username) 与头像 (avatarUrl) 为各客户端本地个性化设置，不参与对比与同步
                 check("webDavUrl", "WebDAV 地址", matchedLocal.webDavUrl, rAcc.webDavUrl)
                 check("webDavUser", "WebDAV 账号", matchedLocal.webDavUser, rAcc.webDavUser)
                 check("webDavPass", "WebDAV 密码", matchedLocal.webDavPass, rAcc.webDavPass, isSecret = true)
@@ -503,15 +520,14 @@ class OneYesClient(
                 check("secretKey", "S3 SecretKey", matchedLocal.secretKey, rAcc.secretKey, isSecret = true)
                 check("diaryBaseUrl", "日记根地址", matchedLocal.diaryBaseUrl, rAcc.diaryBaseUrl)
                 check("shareBaseUrl", "分享根地址", matchedLocal.shareBaseUrl, rAcc.shareBaseUrl)
-                // 头像为各客户端本地设置，不参与对比与同步
                 check("messageTemplate", "消息模板", matchedLocal.messageTemplate, rAcc.messageTemplate)
 
                 accountDiffs.add(
                     AccountDiffItem(
                         key = rKey,
-                        title = rAcc.name.ifBlank { matchedLocal.name.ifBlank { rAcc.username.ifBlank { "未命名配置" } } },
+                        title = rAcc.name.ifBlank { matchedLocal.name.ifBlank { rAcc.saveDir.ifBlank { "未命名配置" } } },
                         status = if (changes.isNotEmpty()) ConfigDiffStatus.MODIFIED else ConfigDiffStatus.IDENTICAL,
-                        remoteAccount = rAcc,
+                        remoteAccount = stripLocalPersonalFields(rAcc),
                         localAccount = matchedLocal,
                         matchedLocalId = matchedLocal.id,
                         changes = changes
@@ -596,13 +612,13 @@ class OneYesClient(
         diffResult.accounts.forEach { item ->
             if (selectedAccountKeys.contains(item.key) && item.remoteAccount != null) {
                 if (item.status == ConfigDiffStatus.REMOTE_NEW) {
-                    // 云端新增项不带头像
-                    settingsRepository.saveAccount(stripAvatar(item.remoteAccount))
+                    // 云端新增项赋予本机默认昵称且不带头像
+                    settingsRepository.saveAccount(initNewRemoteAccountForLocal(item.remoteAccount))
                     appliedCount++
                 } else if (item.status == ConfigDiffStatus.MODIFIED || item.status == ConfigDiffStatus.IDENTICAL) {
-                    // 保留本地头像，只同步其它字段
+                    // 保留本地昵称与本地头像，只同步其它字段
                     val localId = item.matchedLocalId ?: item.remoteAccount.id
-                    val toSave = keepLocalAvatar(item.remoteAccount, item.localAccount).copy(id = localId)
+                    val toSave = keepLocalPersonalFields(item.remoteAccount, item.localAccount).copy(id = localId)
                     settingsRepository.saveAccount(toSave)
                     appliedCount++
                 }
@@ -642,11 +658,12 @@ class OneYesClient(
 
         val accountsArr = JsonArray()
         content.accounts.forEach { acc ->
-            // 头像属于每个客户端的本地个性化设置，不随配置同步到云端，
-            // 否则某个客户端推送后会把所有客户端的头像变成同一个。
-            val safeAcc = stripAvatar(acc)
+            // 用户昵称与头像均属于每个客户端的本地个性化设置，不随配置同步到云端，
+            // 否则某个客户端推送后会把所有设备的昵称与头像统一成同一个。
+            val safeAcc = stripLocalPersonalFields(acc)
             val obj = gson.toJsonTree(safeAcc).asJsonObject
-            // 兼容 Web/Android：两个字段都写空值，接收端不会误读旧头像
+            // 显式写入空值，接收端不会误读旧昵称与旧头像
+            obj.addProperty("username", "")
             obj.addProperty("avatarUrl", "")
             obj.addProperty("avatar", "")
             accountsArr.add(obj)
