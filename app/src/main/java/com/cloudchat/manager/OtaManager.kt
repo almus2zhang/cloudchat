@@ -66,7 +66,7 @@ object OtaManager {
                 if (!response.isSuccessful) {
                     return@withContext Result.failure(Exception("HTTP ${response.code}"))
                 }
-                val body = response.body?.string() ?: return@withContext Result.success(null)
+                val body = response.body?.string()?.trimStart('\uFEFF') ?: return@withContext Result.success(null)
                 val json = JSONObject(body)
                 val androidObj = json.optJSONObject("android") ?: return@withContext Result.success(null)
 
