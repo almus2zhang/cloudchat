@@ -552,17 +552,10 @@ fun MainScreen(
     var showGuideModal by remember { mutableStateOf(false) }
     var showDebugLogsModal by remember { mutableStateOf(false) }
 
-    // WebRTC 在线列表 & 摄像头/视频推流状态
+    // 在线客户端列表状态
     val onlineClients by chatRepository.onlineClients.collectAsState()
     val myRtcDeviceId = remember { chatRepository.getRtcDeviceId() }
     var showOnlineClientsDialog by remember { mutableStateOf(false) }
-    var showRtcDialog by remember { mutableStateOf(false) }
-    var rtcDialogMode by remember { mutableStateOf("publish") }
-    var rtcAutoStart by remember { mutableStateOf(false) }
-    var rtcTargetClient by remember { mutableStateOf<OnlineClientInfo?>(null) }
-    var isLocalStreaming by remember { mutableStateOf(false) }
-    var allowRemoteCamera by remember { mutableStateOf(RtcConfigStore.getAllowRemoteCamera(context)) }
-    var pendingWakeRequest by remember { mutableStateOf<RemoteCameraCmd?>(null) }
     // 分享目标配置选择：外部分享进入时暂存数据，选择目标账号后再发送
     var shareTargetData by remember { mutableStateOf<com.cloudchat.SharedData?>(null) }
     var showShareTargetDialog by remember { mutableStateOf(false) }
@@ -725,110 +718,14 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(chatRepository) {
-        chatRepository.remoteCameraCmd.collect { cmd ->
-            if (cmd.action == "start_camera") {
-                if (RtcConfigStore.getAllowRemoteCamera(context)) {
-                    rtcDialogMode = "publish"
-                    rtcAutoStart = true
-                    rtcTargetClient = null
-                    showRtcDialog = true
-                } else {
-                    pendingWakeRequest = cmd
-                }
-            }
-        }
-    }
-
-    pendingWakeRequest?.let { req ->
-        AlertDialog(
-            onDismissRequest = { pendingWakeRequest = null },
-            title = { Text("远程摄像头请求") },
-            text = { Text("在线设备「${req.fromName.ifBlank { req.fromDeviceId }}」请求打开您的摄像头实时画面，是否允许？") },
-            confirmButton = {
-                Button(onClick = {
-                    pendingWakeRequest = null
-                    rtcDialogMode = "publish"
-                    rtcAutoStart = true
-                    rtcTargetClient = null
-                    showRtcDialog = true
-                }) { Text("允许打开") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingWakeRequest = null }) { Text("拒绝") }
-            }
-        )
-    }
-
     if (showOnlineClientsDialog) {
         OnlineClientsDialog(
             clients = onlineClients,
             myDeviceId = myRtcDeviceId,
-            isStreaming = isLocalStreaming,
-            allowRemoteCamera = allowRemoteCamera,
-            onToggleAllowRemote = { allow ->
-                allowRemoteCamera = allow
-                RtcConfigStore.setAllowRemoteCamera(context, allow)
-                scope.launch { chatRepository.syncPresenceHeartbeat() }
-            },
             onRefresh = {
                 scope.launch { chatRepository.syncPresenceHeartbeat() }
             },
-            onStartMyStream = {
-                rtcDialogMode = "publish"
-                rtcAutoStart = false
-                rtcTargetClient = null
-                showRtcDialog = true
-            },
-            onStopMyStream = {
-                showRtcDialog = false
-                isLocalStreaming = false
-                chatRepository.setLocalStreamingState(false, "", "")
-            },
-            onWatchClient = { target ->
-                showOnlineClientsDialog = false
-                rtcDialogMode = "watch"
-                rtcAutoStart = false
-                rtcTargetClient = target
-                showRtcDialog = true
-            },
-            onWakeClient = { target ->
-                val targetPath = target.streamPath.ifBlank {
-                    RtcConfigStore.buildStreamPath(currentConfig?.saveDir, target.deviceId)
-                }
-                scope.launch {
-                    try {
-                        chatRepository.sendRemoteCameraCommand(target.deviceId, targetPath)
-                        showOnlineClientsDialog = false
-                        rtcDialogMode = "watch"
-                        rtcAutoStart = false
-                        rtcTargetClient = target.copy(streamPath = targetPath)
-                        showRtcDialog = true
-                    } catch (e: Exception) {
-                        android.widget.Toast.makeText(context, "发送请求失败: ${e.message}", android.widget.Toast.LENGTH_SHORT).show()
-                    }
-                }
-            },
             onDismiss = { showOnlineClientsDialog = false }
-        )
-    }
-
-    if (showRtcDialog) {
-        RtcLiveDialog(
-            mode = rtcDialogMode,
-            autoStartCamera = rtcAutoStart,
-            targetClient = rtcTargetClient,
-            saveDir = currentConfig?.saveDir,
-            myDeviceId = myRtcDeviceId,
-            onStreamingStateChanged = { streaming, path, type ->
-                isLocalStreaming = streaming
-                chatRepository.setLocalStreamingState(streaming, path, type)
-            },
-            onDismiss = {
-                showRtcDialog = false
-                isLocalStreaming = false
-                chatRepository.setLocalStreamingState(false, "", "")
-            }
         )
     }
     
@@ -1639,29 +1536,14 @@ fun MainScreen(
                                             modifier = Modifier
                                                 .size(7.dp)
                                                 .clip(CircleShape)
-                                                .background(if (isLocalStreaming) Color(0xFFEF4444) else Color(0xFF10B981))
+                                                .background(Color(0xFF10B981))
                                         )
                                         Spacer(modifier = Modifier.width(4.dp))
                                         Text(
                                             text = "在线(${onlineClients.size})",
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = if (isLocalStreaming) Color(0xFFEF4444) else Color(0xFF10B981)
-                                        )
-                                    }
-                                    IconButton(
-                                        modifier = Modifier.size(36.dp),
-                                        onClick = {
-                                            rtcDialogMode = "publish"
-                                            rtcAutoStart = false
-                                            rtcTargetClient = null
-                                            showRtcDialog = true
-                                        }
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Videocam,
-                                            contentDescription = "共享摄像头/视频推送",
-                                            tint = if (isLocalStreaming) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurface
+                                            color = Color(0xFF10B981)
                                         )
                                     }
                                     TopBarActionsContent(
