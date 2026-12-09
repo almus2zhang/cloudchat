@@ -14,6 +14,8 @@ import com.cloudchat.storage.S3StorageProvider
 import com.cloudchat.storage.StorageProvider
 import com.cloudchat.storage.WebDavStorageProvider
 import com.cloudchat.utils.NetworkUtils
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import com.google.gson.Gson
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -2564,6 +2566,55 @@ class ChatRepository(private val context: Context) {
         syncHistory()
     }
 
+    private suspend fun shortenUrlWithXgd(longUrl: String): String = withContext(Dispatchers.IO) {
+        if (!longUrl.startsWith("http://", ignoreCase = true) && !longUrl.startsWith("https://", ignoreCase = true)) {
+            return@withContext longUrl
+        }
+        try {
+            val tz = java.util.TimeZone.getDefault().id.ifBlank { "Asia/Shanghai" }
+            val bodyJson = org.json.JSONObject().apply {
+                put("customId", org.json.JSONObject.NULL)
+                put("expire", org.json.JSONObject.NULL)
+                put("start", org.json.JSONObject.NULL)
+                put("passwd", org.json.JSONObject.NULL)
+                put("url", longUrl)
+                put("analytics", 0)
+                put("timezone", tz)
+            }.toString()
+
+            val client = NetworkUtils.getSafeOkHttpClient()
+                .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+
+            val mediaType = "application/json; charset=utf-8".toMediaType()
+            val reqBody = bodyJson.toRequestBody(mediaType)
+            val request = okhttp3.Request.Builder()
+                .url("https://x.gd/api/v1/shorten")
+                .post(reqBody)
+                .header("Content-Type", "application/json")
+                .build()
+
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    Log.w("ChatRepository", "x.gd shorten HTTP ${resp.code}")
+                    return@withContext longUrl
+                }
+                val respText = resp.body?.string() ?: return@withContext longUrl
+                val root = org.json.JSONObject(respText)
+                val code = root.optJSONObject("status")?.optInt("code", -1) ?: -1
+                val id = root.optJSONObject("results")?.optString("id", "") ?: ""
+                if (code == 200 && id.isNotBlank()) {
+                    return@withContext "https://x.gd/$id"
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("ChatRepository", "x.gd shorten failed, fallback to original URL: ${e.message}")
+        }
+        longUrl
+    }
+
     suspend fun remoteShareMessages(messageIds: Set<String>): Pair<Int, Int> = withContext(Dispatchers.IO) {
         val provider = storageProvider ?: return@withContext Pair(0, 0)
         val config = currentConfig
@@ -2586,7 +2637,8 @@ class ChatRepository(private val context: Context) {
                     if (!destFileName.isNullOrBlank()) {
                         successCount++
                         if (shareBaseUrl.isNotBlank()) {
-                            generatedLinks.add("$shareBaseUrl/$destFileName")
+                            val rawLink = "$shareBaseUrl/$destFileName"
+                            generatedLinks.add(shortenUrlWithXgd(rawLink))
                         }
                     }
                 }
