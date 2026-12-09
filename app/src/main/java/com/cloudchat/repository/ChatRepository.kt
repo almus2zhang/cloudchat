@@ -118,6 +118,110 @@ class ChatRepository(private val context: Context) {
     val sourceReadyToDelete = MutableSharedFlow<String>(extraBufferCapacity = 32)
     val isServerConnected = _isServerConnected.asStateFlow()
 
+    // ===== WebRTC 在线列表心跳 & 远程唤醒信令 =====
+    private val _onlineClients = MutableStateFlow<List<com.cloudchat.ui.OnlineClientInfo>>(emptyList())
+    val onlineClients = _onlineClients.asStateFlow()
+
+    private val _remoteCameraCmd = MutableSharedFlow<com.cloudchat.ui.RemoteCameraCmd>(extraBufferCapacity = 8)
+    val remoteCameraCmd = _remoteCameraCmd
+
+    @Volatile private var localIsStreaming = false
+    @Volatile private var localStreamPath = ""
+    @Volatile private var localStreamType = ""
+    @Volatile private var lastPresenceHeartbeatAt = 0L
+    private val handledRemoteCmdIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun getRtcDeviceId(): String {
+        val prefs = context.getSharedPreferences("rtc_prefs", Context.MODE_PRIVATE)
+        var id = prefs.getString("device_id", null)
+        if (id.isNullOrBlank()) {
+            id = "and_${java.lang.Long.toString(System.currentTimeMillis(), 36)}_${UUID.randomUUID().toString().take(5)}"
+            prefs.edit().putString("device_id", id).apply()
+        }
+        return id
+    }
+
+    fun setLocalStreamingState(isStreaming: Boolean, streamPath: String, streamType: String) {
+        localIsStreaming = isStreaming
+        localStreamPath = streamPath
+        localStreamType = streamType
+        scope.launch(Dispatchers.IO) {
+            syncPresenceHeartbeat()
+        }
+    }
+
+    suspend fun syncPresenceHeartbeat(): List<com.cloudchat.ui.OnlineClientInfo> = withContext(Dispatchers.IO) {
+        val provider = storageProvider ?: return@withContext _onlineClients.value
+        val config = currentConfig ?: return@withContext _onlineClients.value
+        val myId = getRtcDeviceId()
+        val now = System.currentTimeMillis()
+        val ttlMs = 50_000L
+        val allowRemote = com.cloudchat.ui.RtcConfigStore.getAllowRemoteCamera(context)
+
+        val existing = mutableListOf<com.cloudchat.ui.OnlineClientInfo>()
+        try {
+            val raw = provider.downloadText("rtc_presence.json")
+            if (!raw.isNullOrBlank()) {
+                val type = object : TypeToken<List<com.cloudchat.ui.OnlineClientInfo>>() {}.type
+                val parsed: List<com.cloudchat.ui.OnlineClientInfo>? = gson.fromJson(raw, type)
+                if (parsed != null) {
+                    existing.addAll(parsed.filter { it.deviceId.isNotBlank() && it.deviceId != myId && (now - it.lastSeen < ttlMs) })
+                }
+            }
+        } catch (_: Exception) {}
+
+        val myEntry = com.cloudchat.ui.OnlineClientInfo(
+            deviceId = myId,
+            username = config.username.ifBlank { "Android" },
+            platform = "android",
+            isStreaming = localIsStreaming,
+            streamPath = localStreamPath,
+            streamType = localStreamType,
+            allowRemoteCamera = allowRemote,
+            lastSeen = now
+        )
+        val updated = listOf(myEntry) + existing
+        _onlineClients.value = updated
+        lastPresenceHeartbeatAt = now
+        try {
+            provider.uploadText(gson.toJson(updated), "rtc_presence.json")
+        } catch (e: Exception) {
+            Log.w("ChatRepository", "Presence heartbeat upload failed: ${e.message}")
+        }
+        updated
+    }
+
+    suspend fun sendRemoteCameraCommand(targetDeviceId: String, streamPath: String) = withContext(Dispatchers.IO) {
+        val provider = storageProvider ?: throw IllegalStateException("未连接到存储服务器")
+        val config = currentConfig ?: throw IllegalStateException("未配置账号")
+        val cmd = com.cloudchat.ui.RemoteCameraCmd(
+            cmdId = "cmd_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(5)}",
+            action = "start_camera",
+            fromDeviceId = getRtcDeviceId(),
+            fromName = config.username.ifBlank { "Android" },
+            streamPath = streamPath,
+            ts = System.currentTimeMillis()
+        )
+        provider.uploadText(gson.toJson(cmd), "rtc_cmd_${targetDeviceId}.json")
+    }
+
+    private suspend fun pollRemoteCameraCommand() = withContext(Dispatchers.IO) {
+        val provider = storageProvider ?: return@withContext
+        val myId = getRtcDeviceId()
+        val fileName = "rtc_cmd_${myId}.json"
+        try {
+            val raw = provider.downloadText(fileName)
+            if (raw.isNullOrBlank() || raw.trim() == "{}") return@withContext
+            val cmd = gson.fromJson(raw, com.cloudchat.ui.RemoteCameraCmd::class.java) ?: return@withContext
+            if (cmd.cmdId.isBlank() || cmd.action.isBlank()) return@withContext
+            if (!handledRemoteCmdIds.add(cmd.cmdId)) return@withContext
+            try { provider.uploadText("{}", fileName) } catch (_: Exception) {}
+            if (System.currentTimeMillis() - cmd.ts <= 35_000L) {
+                _remoteCameraCmd.tryEmit(cmd)
+            }
+        } catch (_: Exception) {}
+    }
+
     // 头像解析重试世代号：当 storageProvider 初始化完成、网络恢复或新头像上传后递增，驱动 UI 重新解析未命中的头像
     private val _avatarRetryEpoch = MutableStateFlow(0)
     val avatarRetryEpoch = _avatarRetryEpoch.asStateFlow()
@@ -1002,6 +1106,10 @@ class ChatRepository(private val context: Context) {
                     }
                     if (storageProvider != null && currentConfig != null) {
                         refreshHistoryFromCloud()
+                        if (now - lastPresenceHeartbeatAt >= 15_000L) {
+                            syncPresenceHeartbeat()
+                        }
+                        pollRemoteCameraCommand()
                     }
                 } catch (e: Exception) {
                     Log.e("ChatRepository", "Sync loop error", e)
