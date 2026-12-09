@@ -502,7 +502,9 @@ fun RtcLiveDialog(
                                 addJavascriptInterface(object {
                                     @JavascriptInterface
                                     fun onStreamState(isStreaming: Boolean, streamPath: String, streamType: String) {
-                                        onStreamingStateChanged(isStreaming, streamPath, streamType)
+                                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                            onStreamingStateChanged(isStreaming, streamPath, streamType)
+                                        }
                                     }
                                 }, "AndroidBridge")
 
@@ -634,9 +636,18 @@ function waitIce(peer) {
   return new Promise(resolve => {
     if (peer.iceGatheringState === 'complete') return resolve();
     let done = false;
+    let hasCand = false;
     const fin = () => { if (!done) { done = true; resolve(); } };
     peer.onicegatheringstatechange = () => { if (peer.iceGatheringState === 'complete') fin(); };
-    setTimeout(fin, 1500);
+    peer.onicecandidate = (e) => {
+      if (e.candidate) {
+        hasCand = true;
+        setTimeout(() => { if (hasCand) fin(); }, 80);
+      } else {
+        fin();
+      }
+    };
+    setTimeout(fin, 350);
   });
 }
 
@@ -691,7 +702,7 @@ async function startFilePublish() {
 }
 
 async function publishStream(stream, type) {
-  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  pc = new RTCPeerConnection({ iceServers: [] });
   stream.getTracks().forEach(t => pc.addTrack(t, stream));
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
@@ -719,7 +730,7 @@ async function startWatch(attempt = 0) {
     setMsg('正在连接对方实时画面...');
   }
   try {
-    pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    pc = new RTCPeerConnection({ iceServers: [] });
     const remote = new MediaStream();
     pc.ontrack = (ev) => {
       const tracks = ev.streams && ev.streams[0] ? ev.streams[0].getTracks() : [ev.track];
@@ -742,9 +753,9 @@ async function startWatch(attempt = 0) {
     });
     if (!res.ok) {
       pc.close(); pc = null;
-      if (res.status === 404 && attempt < 15) {
-        setMsg('等待对方摄像头就绪 (' + (attempt + 1) + '/15)...');
-        retryTimer = setTimeout(() => startWatch(attempt + 1), 2000);
+      if (res.status === 404 && attempt < 25) {
+        setMsg('等待对方摄像头就绪 (' + (attempt + 1) + '/25)...');
+        retryTimer = setTimeout(() => startWatch(attempt + 1), 1000);
         return;
       }
       throw new Error('拉流失败 HTTP ' + res.status);

@@ -92,6 +92,7 @@ class ChatRepository(private val context: Context) {
     val syncInterval = _syncInterval.asStateFlow()
 
     private var syncJob: kotlinx.coroutines.Job? = null
+    private var rtcCmdJob: kotlinx.coroutines.Job? = null
     private var lastKnownCloudTime: Long = 0L
 
     private val _downloadProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
@@ -1109,10 +1110,20 @@ class ChatRepository(private val context: Context) {
                         if (now - lastPresenceHeartbeatAt >= 15_000L) {
                             syncPresenceHeartbeat()
                         }
-                        pollRemoteCameraCommand()
                     }
                 } catch (e: Exception) {
                     Log.e("ChatRepository", "Sync loop error", e)
+                }
+            }
+        }
+
+        // 独立轻量协程：每 1.5 秒轮询一次远程摄像头唤醒指令，不被历史同步阻塞
+        rtcCmdJob?.cancel()
+        rtcCmdJob = kotlinx.coroutines.MainScope().launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(1500L)
+                if (storageProvider != null && currentConfig != null) {
+                    pollRemoteCameraCommand()
                 }
             }
         }
