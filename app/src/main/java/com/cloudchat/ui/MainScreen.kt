@@ -505,6 +505,7 @@ fun MainScreen(
     val accounts by settingsRepository.accounts.collectAsState(initial = emptyList())
     val messages by chatRepository.messages.collectAsState()
     val uploadProgress by chatRepository.uploadProgress.collectAsState()
+    val uploadSpeed by chatRepository.uploadSpeed.collectAsState()
     val downloadProgress by chatRepository.downloadProgress.collectAsState()
     val activeDownloadIds by chatRepository.activeDownloadIds.collectAsState()
     val syncInterval by chatRepository.syncInterval.collectAsState()
@@ -1861,6 +1862,7 @@ fun MainScreen(
                 context = context,
                 currentConfig = currentConfig,
                 uploadProgress = uploadProgress,
+                uploadSpeed = uploadSpeed,
                 downloadProgress = downloadProgress,
                 activeDownloadIds = activeDownloadIds,
                 autoDownloadLimit = autoDownloadLimit,
@@ -3600,6 +3602,7 @@ fun AudioMessageBubble(
 fun DiaryBubble(
     message: ChatMessage,
     progress: Int?,
+    uploadSpeedBps: Long? = null,
     chatRepository: ChatRepository,
     isSelected: Boolean,
     autoDownloadLimit: Long,
@@ -3902,7 +3905,9 @@ fun DiaryBubble(
                         MessageStatus.SENDING -> {
                             CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("发送中...", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                            val pText = if (progress != null && progress in 0..100) " ${progress}%" else "..."
+                            val sText = if (uploadSpeedBps != null && uploadSpeedBps > 0L) " · ${formatFileSize(uploadSpeedBps)}/s" else ""
+                            Text("发送中$pText$sText", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
                         }
                         MessageStatus.FAILED -> {
                             val scope = rememberCoroutineScope()
@@ -3935,6 +3940,7 @@ fun DiaryBubble(
 fun ChatBubble(
     message: ChatMessage, 
     progress: Int?, 
+    uploadSpeedBps: Long? = null,
     chatRepository: ChatRepository,
     isSelected: Boolean,
     autoDownloadLimit: Long,
@@ -4305,8 +4311,9 @@ fun ChatBubble(
             ) {
                 if (message.status == MessageStatus.SENDING) {
                     val progressText = if (progress != null && progress != -1) "$progress%" else "..."
+                    val speedText = if (uploadSpeedBps != null && uploadSpeedBps > 0L) " · ${formatFileSize(uploadSpeedBps)}/s" else ""
                     Text(
-                        text = "Sending $progressText",
+                        text = "Sending $progressText$speedText",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -6388,6 +6395,7 @@ fun androidx.compose.foundation.layout.ColumnScope.ChatMessageList(
     context: android.content.Context,
     currentConfig: com.cloudchat.model.ServerConfig?,
     uploadProgress: Map<String, Int>,
+    uploadSpeed: Map<String, Long> = emptyMap(),
     downloadProgress: Map<String, Int>,
     activeDownloadIds: Set<String>,
     autoDownloadLimit: Long,
@@ -6475,10 +6483,12 @@ fun androidx.compose.foundation.layout.ColumnScope.ChatMessageList(
                         }
                     }
 
+                    val uploadSpeedBps = if (message.status == MessageStatus.SENDING) uploadSpeed[message.id] else null
                     if (isDiaryTemplate) {
                         DiaryBubble(
                             message = message,
                             progress = progress,
+                            uploadSpeedBps = uploadSpeedBps,
                             chatRepository = chatRepository,
                             isSelected = selectedIds.contains(message.id),
                             autoDownloadLimit = autoDownloadLimit,
@@ -6496,6 +6506,7 @@ fun androidx.compose.foundation.layout.ColumnScope.ChatMessageList(
                         ChatBubble(
                             message = message,
                             progress = progress,
+                            uploadSpeedBps = uploadSpeedBps,
                             chatRepository = chatRepository,
                             isSelected = selectedIds.contains(message.id),
                             autoDownloadLimit = autoDownloadLimit,

@@ -88,6 +88,12 @@ class ChatRepository(private val context: Context) {
     private val _uploadProgress = MutableStateFlow<Map<String, Int>>(emptyMap())
     val uploadProgress = _uploadProgress.asStateFlow()
 
+    private val _uploadSpeed = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val uploadSpeed = _uploadSpeed.asStateFlow()
+
+    private data class UploadSpeedTracker(var lastTimeMs: Long, var lastBytes: Long)
+    private val uploadSpeedTrackers = java.util.concurrent.ConcurrentHashMap<String, UploadSpeedTracker>()
+
     private val _syncInterval = MutableStateFlow(5000L) // Default 5s
     val syncInterval = _syncInterval.asStateFlow()
 
@@ -256,6 +262,8 @@ class ChatRepository(private val context: Context) {
         autoRetryNextAt.remove(messageId)
         lastUploadProgressAt.remove(messageId)
         _uploadProgress.update { it - messageId }
+        _uploadSpeed.update { it - messageId }
+        uploadSpeedTrackers.remove(messageId)
         scope.launch {
             updateMessageStatus(messageId, com.cloudchat.model.MessageStatus.FAILED)
         }
@@ -299,10 +307,23 @@ class ChatRepository(private val context: Context) {
         }
     }
 
-    /** 记录一次有效上传进度，刷新活跃时间（供卡顿检测使用） */
+    /** 记录一次有效上传进度，刷新活跃时间并计算上传速度（B/s） */
     private fun markUploadProgress(messageId: String, progress: Int) {
-        lastUploadProgressAt[messageId] = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        lastUploadProgressAt[messageId] = now
         _uploadProgress.update { it + (messageId to progress) }
+        val totalBytes = _messages.value.firstOrNull { it.id == messageId }?.fileSize ?: 0L
+        if (totalBytes > 0L) {
+            val currentBytes = ((totalBytes.toDouble() * progress.coerceIn(0, 100)) / 100.0).toLong()
+            val tracker = uploadSpeedTrackers.getOrPut(messageId) { UploadSpeedTracker(now, currentBytes) }
+            val dt = now - tracker.lastTimeMs
+            if (dt >= 500L && currentBytes > tracker.lastBytes) {
+                val speedBps = ((currentBytes - tracker.lastBytes) * 1000L) / dt
+                tracker.lastTimeMs = now
+                tracker.lastBytes = currentBytes
+                _uploadSpeed.update { it + (messageId to speedBps) }
+            }
+        }
     }
 
     private fun getLocalHistoryFile(accountId: String): File {
@@ -1380,6 +1401,10 @@ class ChatRepository(private val context: Context) {
 
                     updateMessageStatus(newMessage.id, MessageStatus.SUCCESS)
                     _uploadProgress.update { it - newMessage.id }
+                _uploadSpeed.update { it - newMessage.id }
+                uploadSpeedTrackers.remove(newMessage.id)
+                    _uploadSpeed.update { it - newMessage.id }
+                    uploadSpeedTrackers.remove(newMessage.id)
 
                     // 移动模式：上传已成功，先把应用内显示指向本地缓存副本，
                     // 再通知 UI 删除原始源文件（图库需用户授权，避免误删）
@@ -1398,6 +1423,8 @@ class ChatRepository(private val context: Context) {
             } catch (e: Exception) {
                 Log.e("ChatRepository", "Cloud upload failed for message ${newMessage.id}", e)
                 _uploadProgress.update { it - newMessage.id }
+                _uploadSpeed.update { it - newMessage.id }
+                uploadSpeedTrackers.remove(newMessage.id)
                 updateMessageStatus(newMessage.id, MessageStatus.FAILED)
                 config.id.let { saveLocalHistory(it) }
                 // 弱网自动重试（用户主动取消的不重试）
@@ -1486,6 +1513,8 @@ class ChatRepository(private val context: Context) {
                             Log.d("ChatRepository", "Resend: File $fileName already exists on server ($remoteSize bytes), marking SUCCESS")
                             updateMessageStatus(messageId, MessageStatus.SUCCESS)
                             _uploadProgress.update { it - messageId }
+        _uploadSpeed.update { it - messageId }
+        uploadSpeedTrackers.remove(messageId)
                         } else {
                             val uploadStream = if (targetFile.exists() && targetFile.length() > 0L) {
                                 targetFile.inputStream()
@@ -1511,11 +1540,15 @@ class ChatRepository(private val context: Context) {
                             }
                             updateMessageStatus(messageId, MessageStatus.SUCCESS)
                             _uploadProgress.update { it - messageId }
+        _uploadSpeed.update { it - messageId }
+        uploadSpeedTrackers.remove(messageId)
                         }
                     }
                 } catch (e: Exception) {
                     Log.e("ChatRepository", "Resend message failed for $messageId", e)
                     _uploadProgress.update { it - messageId }
+        _uploadSpeed.update { it - messageId }
+        uploadSpeedTrackers.remove(messageId)
                     updateMessageStatus(messageId, MessageStatus.FAILED)
                     currentConfig?.id?.let { saveLocalHistory(it) }
                     if (!cancelledUploadIds.contains(messageId)) {
